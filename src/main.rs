@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use graphql_waf::config::load_toml_config;
-use graphql_waf::proxy::resolve_worker_threads;
-use graphql_waf::proxy::{run, Cli};
+use tollgate::config::load_toml_config;
+use tollgate::proxy::resolve_worker_threads;
+use tollgate::proxy::{run, Cli};
 
 fn main() -> Result<()> {
     let cli = Cli::parse();

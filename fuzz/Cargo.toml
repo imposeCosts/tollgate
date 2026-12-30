@@ -1,5 +1,5 @@
 [package]
-name = "graphql-waf-fuzz"
+name = "tollgate-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -14,7 +14,7 @@ http = "0.2"
 hyper = { version = "0.14", default-features = false }
 wirefilter-engine = "0.6"
 
-[dependencies.graphql-waf]
+[dependencies.tollgate]
 path = ".."
 
 [[bin]]

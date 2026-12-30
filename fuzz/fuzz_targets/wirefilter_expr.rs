@@ -1,6 +1,6 @@
 #![no_main]
 
-use graphql_waf::proxy::build_scheme;
+use tollgate::proxy::build_scheme;
 use libfuzzer_sys::fuzz_target;
 
 // Exercises wirefilter expression parsing (the `--wirefilter`/`WAF_WIREFILTER` config value,

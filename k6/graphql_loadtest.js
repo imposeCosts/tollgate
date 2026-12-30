@@ -145,14 +145,14 @@ export default function () {
     // amplification rather than repeated inline field bodies.
     gql(QUERY_FRAGMENT_AMPLIFICATION, {}, 400, true);
   } else if (mode === "ratelimit") {
-    // PLACEHOLDER / future-proofing: graphql-waf has no rate-limiting feature yet (see
+    // PLACEHOLDER / future-proofing: tollgate has no rate-limiting feature yet (see
     // TODO.MD). This mode fires requests back-to-back from a single VU with no sleep between
     // them and currently expects every one to succeed -- once distributed rate limiting lands,
     // update the expected status/check here to assert some requests get throttled (e.g. 429).
     // This mode does not implement rate limiting itself; it only documents/tracks the gap.
     gql(QUERY_PING, {}, 200, false);
   } else if (mode === "auth_bypass") {
-    // PLACEHOLDER: graphql-waf has no auth-aware rules today (confirmed empirically --
+    // PLACEHOLDER: tollgate has no auth-aware rules today (confirmed empirically --
     // gotestwaf-testcases/owasp-api/api2-broken-auth.yml is 0% blocked by design, since
     // validating Authorization/JWT semantics is an application concern, not a WAF one). This
     // mode documents that a malformed bearer token currently reaches the upstream unmodified;

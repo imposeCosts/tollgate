@@ -1,6 +1,6 @@
 rules:
   # --- Local project-specific rules (high-signal) ---
-  - id: graphql-waf-no-logs-with-secrets
+  - id: tollgate-no-logs-with-secrets
     languages: [rust]
     severity: WARNING
     message: "Avoid logging Authorization or raw request bodies."

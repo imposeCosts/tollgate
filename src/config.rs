@@ -29,9 +29,12 @@ pub struct GraphqlSection {
     pub block_introspection: Option<bool>,
     pub allow_introspection_header: Option<String>,
     pub allow_get: Option<bool>,
+    pub block_graphiql: Option<bool>,
     pub block_invalid_query: Option<bool>,
     pub block_batch: Option<bool>,
+    pub max_batch_operations: Option<usize>,
     pub max_query_bytes: Option<usize>,
+    pub max_tokens: Option<usize>,
     pub max_depth: Option<usize>,
     pub max_aliases: Option<usize>,
     pub max_directives: Option<usize>,
@@ -56,4 +59,34 @@ pub fn load_toml_config(path: &Path) -> Result<TomlConfig> {
     let cfg = toml::from_str::<TomlConfig>(&txt)
         .with_context(|| format!("parse TOML config: {}", path.display()))?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_example_config_loads() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("waf.example.toml");
+        let cfg = load_toml_config(&path).unwrap();
+        let waf = cfg.waf.unwrap();
+        assert_eq!(waf.listen_port, Some(8080));
+        assert_eq!(waf.mode.as_deref(), Some("block"));
+        assert_eq!(waf.reject_oversized_body, Some(true));
+        assert_eq!(cfg.graphql.unwrap().max_depth, Some(20));
+    }
+
+    #[test]
+    fn errors_name_the_file_and_the_step() {
+        let dir = std::env::temp_dir().join(format!("tollgate-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.toml");
+        let err = load_toml_config(&missing).unwrap_err().to_string();
+        assert_eq!(err, format!("read config file: {}", missing.display()));
+        let bad = dir.join("bad.toml");
+        std::fs::write(&bad, "[waf]\nlisten_port = \"eighty\"\n").unwrap();
+        let err = load_toml_config(&bad).unwrap_err().to_string();
+        assert_eq!(err, format!("parse TOML config: {}", bad.display()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

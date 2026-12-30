@@ -1,10 +1,10 @@
-# graphql-waf
+# tollgate
 A modescurity + graphql WAF. Extendible and high speed written in rust.
 
 ## Architecture
 
-`graphql-waf` is a `hyper`-based reverse proxy (`src/main.rs` is a thin CLI/runtime bootstrap;
-the proxy logic lives in the `graphql_waf` library crate, `src/proxy.rs` + `src/graphql_security.rs`).
+`tollgate` is a `hyper`-based reverse proxy (`src/main.rs` is a thin CLI/runtime bootstrap;
+the proxy logic lives in the `tollgate` library crate, `src/proxy.rs` + `src/graphql_security.rs`).
 For each request in `audit`/`block` mode, `handle_request` (`src/proxy.rs`):
 
 1. Buffers the request body once, up to `max_body_bytes` (bodies larger than that are rejected
@@ -12,7 +12,8 @@ For each request in `audit`/`block` mode, `handle_request` (`src/proxy.rs`):
 2. Runs three independent detectors and ORs their results into a single block decision:
    - **GraphQL security** (`src/graphql_security.rs`): introspection detection, GraphQL-over-GET
      blocking, batch detection, and structural limits (depth/aliases/directives/cost/variables)
-     computed via `graphql-parser`.
+     computed via `graphql-parser`. The query and variables in the URL **and** in the body are
+     checked, for every operation of a batch, because the upstream may execute any of them.
    - **Wirefilter** ([Cloudflare's `wirefilter`](https://github.com/cloudflare/wirefilter)):
      a small fixed field scheme (method/host/UA/content-type/path/query/authorization/XFF/x-real-ip)
      evaluated against a user-supplied expression.
@@ -48,6 +49,18 @@ make fmt
 make clippy
 ```
 
+### Lockdown test against the real upstream
+
+`tests/dvga_lockdown.rs` puts the WAF in front of the real `dvga-like-server` upstream with the
+strictest config every protection supports, fires one attack per protection through it, and
+asserts each is blocked while a legitimate baseline query still gets real data back. It's
+`#[ignore]`d by default (it builds and spawns a separate process bound to `127.0.0.1:4000`, so it
+needs a free port and extra build time) — run it explicitly:
+
+```bash
+cargo test --test dvga_lockdown -- --ignored
+```
+
 ## Run
 
 This is a **reverse-proxy WAF**: it listens on `--listen-host/--listen-port`, inspects requests using:
@@ -60,7 +73,7 @@ Then it either **forwards**, **audits**, or **blocks** the request.
 ### Download a release
 
 Prebuilt binaries are published on the
-[Releases](https://github.com/imposeCosts/graphql-waf/releases) page for every tagged version,
+[Releases](https://github.com/imposeCosts/tollgate/releases) page for every tagged version,
 built by `.github/workflows/release.yml`, covering:
 
 - Linux: `amd64`, `arm64`
@@ -68,32 +81,32 @@ built by `.github/workflows/release.yml`, covering:
 - Windows: `amd64` (`.exe`)
 - FreeBSD / OpenBSD / NetBSD: `amd64`
 
-Each release includes `graphql-waf`, `dvga-like-server` (the local test upstream), and a
+Each release includes `tollgate`, `dvga-like-server` (the local test upstream), and a
 `SHA256SUMS.txt` to verify the download.
 
 ```bash
-# pick the asset matching your OS/arch, e.g. graphql-waf-linux-amd64
-curl -fsSL -o graphql-waf \
-  https://github.com/imposeCosts/graphql-waf/releases/latest/download/graphql-waf-linux-amd64
+# pick the asset matching your OS/arch, e.g. tollgate-linux-amd64
+curl -fsSL -o tollgate \
+  https://github.com/imposeCosts/tollgate/releases/latest/download/tollgate-linux-amd64
 curl -fsSL -o SHA256SUMS.txt \
-  https://github.com/imposeCosts/graphql-waf/releases/latest/download/SHA256SUMS.txt
+  https://github.com/imposeCosts/tollgate/releases/latest/download/SHA256SUMS.txt
 
-sha256sum -c <(grep graphql-waf-linux-amd64 SHA256SUMS.txt)
-chmod +x graphql-waf
+sha256sum -c <(grep tollgate-linux-amd64 SHA256SUMS.txt)
+chmod +x tollgate
 ```
 
 Then run it against a config file (see `waf.example.toml` and the
 [Configuration reference](#configuration-reference) below for all available options):
 
 ```bash
-./graphql-waf --config waf.example.toml
+./tollgate --config waf.example.toml
 ```
 
 CLI flags and environment variables override the config file, so you can layer overrides on top
 of a base config, e.g.:
 
 ```bash
-./graphql-waf --config waf.example.toml --listen-port 8443 --mode audit
+./tollgate --config waf.example.toml --listen-port 8443 --mode audit
 ```
 
 ## Static analysis (Semgrep)
@@ -280,13 +293,16 @@ for the authoritative field list.
 | `block_introspection` | `--block-introspection` / `WAF_BLOCK_INTROSPECTION` | `false` | Block queries containing `__schema`/`__type`. |
 | `allow_introspection_header` | `--graphql-allow-introspection-header` / `WAF_GRAPHQL_ALLOW_INTROSPECTION_HEADER` | none | If this header is present on the request, introspection blocking is bypassed (e.g. for GoTestWAF). |
 | `allow_get` | `--graphql-allow-get` / `WAF_GRAPHQL_ALLOW_GET` | `false` | Allow GraphQL-over-GET requests. |
-| `block_invalid_query` | `--graphql-block-invalid` / `WAF_GRAPHQL_BLOCK_INVALID` | `true` | Block requests that look like GraphQL but fail to parse. |
-| `block_batch` | `--block-graphql-batch` / `WAF_BLOCK_GRAPHQL_BATCH` | `false` | Block batched JSON requests (array of operations). |
+| `block_graphiql` | `--graphql-block-graphiql` / `WAF_GRAPHQL_BLOCK_GRAPHIQL` | `false` | Block requests targeting the `/graphiql` path (disable the interactive schema explorer in production; see OWASP GraphQL Cheat Sheet). |
+| `block_invalid_query` | `--graphql-block-invalid` / `WAF_GRAPHQL_BLOCK_INVALID` | `true` | Block requests that look like GraphQL but fail to parse. Applies to the URL query and the body separately, so a valid `?query=` does not excuse a body that is not GraphQL. |
+| `block_batch` | `--block-graphql-batch` / `WAF_BLOCK_GRAPHQL_BATCH` | `false` | Block batched JSON requests (array of operations). When `false`, the limits below apply to each operation separately; use `max_batch_operations` to cap how many there are. |
+| `max_batch_operations` | `--graphql-max-batch-operations` / `WAF_GRAPHQL_MAX_BATCH_OPERATIONS` | unset (unlimited) | Maximum number of operations in a batched JSON request. No effect when `block_batch` is `true`. |
 | `max_query_bytes` | `--graphql-max-query-bytes` / `WAF_GRAPHQL_MAX_QUERY_BYTES` | unset (unlimited) | Maximum query document size. |
+| `max_tokens` | `--graphql-max-tokens` / `WAF_GRAPHQL_MAX_TOKENS` | unset (unlimited) | Maximum number of GraphQL lexer tokens in the query document. Distinct from `max_query_bytes`: bounds parser work (heap/CPU) independent of raw byte size -- a compact document can still contain a pathological token count (e.g. hundreds of short aliases). Mirrors graphql-armor's `max-tokens` plugin (default `1000`). |
 | `max_depth` | `--graphql-max-depth` / `WAF_GRAPHQL_MAX_DEPTH` | unset (unlimited) | Maximum selection-set nesting depth. |
 | `max_aliases` | `--graphql-max-aliases` / `WAF_GRAPHQL_MAX_ALIASES` | unset (unlimited) | Maximum number of aliased fields. |
 | `max_directives` | `--graphql-max-directives` / `WAF_GRAPHQL_MAX_DIRECTIVES` | unset (unlimited) | Maximum number of directives used. |
-| `max_cost` | `--graphql-max-cost` / `WAF_GRAPHQL_MAX_COST` | unset (unlimited) | Maximum computed query cost (see cost model below). |
+| `max_cost` | `--graphql-max-cost` / `WAF_GRAPHQL_MAX_COST` | unset (unlimited) | Maximum computed query cost (see cost model below). A field's `first`/`last` argument (if a literal integer) multiplies its cost, e.g. `items(first: 1000) { name }` costs ~1000x a plain `items { name }` -- this prevents bypassing the limit with a large page size. |
 | `cost_scalar_cost` | `--graphql-cost-scalar-cost` / `WAF_GRAPHQL_COST_SCALAR_COST` | `1` | Cost of a scalar leaf field. |
 | `cost_object_cost` | `--graphql-cost-object-cost` / `WAF_GRAPHQL_COST_OBJECT_COST` | `2` | Cost of a field with a sub-selection. |
 | `cost_depth_cost_factor` | `--graphql-cost-depth-cost-factor` / `WAF_GRAPHQL_COST_DEPTH_FACTOR` | `1.5` | Multiplier applied per nesting level. |

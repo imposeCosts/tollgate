@@ -137,7 +137,7 @@ run-dev:
 		cargo build $(CARGO_BUILD_FLAG) --manifest-path dvga-like-server/Cargo.toml; \
 		cargo build $(CARGO_BUILD_FLAG); \
 		up_bin="dvga-like-server/target/$(CARGO_PROFILE_DIR)/dvga-like-server"; \
-		waf_bin="target/$(CARGO_PROFILE_DIR)/graphql-waf"; \
+		waf_bin="target/$(CARGO_PROFILE_DIR)/tollgate"; \
 		cores="$$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"; \
 		waf_threads_arg=""; \
 		if [[ "$(RUN_DEV_WAF_ARGS)" != *"--worker-threads"* ]]; then \
@@ -147,12 +147,12 @@ run-dev:
 		"$$up_bin" >/tmp/dvga-like-server.log 2>&1 & up_pid="$$!"; \
 		sleep 0.5; \
 		echo "Starting WAF at $(WAF_URL) -> $(UPSTREAM_URL)"; \
-		"$$waf_bin" --upstream "$(UPSTREAM_URL)" $$waf_threads_arg $(RUN_DEV_WAF_ARGS) >/tmp/graphql-waf.log 2>&1 & waf_pid="$$!"; \
+		"$$waf_bin" --upstream "$(UPSTREAM_URL)" $$waf_threads_arg $(RUN_DEV_WAF_ARGS) >/tmp/tollgate.log 2>&1 & waf_pid="$$!"; \
 		trap "kill $$waf_pid $$up_pid >/dev/null 2>&1 || true" EXIT INT TERM; \
 		echo ""; \
 		echo "Upstream: $(UPSTREAM_URL)/graphql (graphiql: $(UPSTREAM_URL)/graphiql)"; \
 		echo "WAF:      $(WAF_URL)/graphql"; \
-		echo "Logs:     /tmp/dvga-like-server.log /tmp/graphql-waf.log"; \
+		echo "Logs:     /tmp/dvga-like-server.log /tmp/tollgate.log"; \
 		echo ""; \
 		echo "Press Ctrl+C to stop."; \
 		wait \
@@ -257,7 +257,7 @@ perf-k6:
 		cargo build $(CARGO_BUILD_FLAG) --manifest-path dvga-like-server/Cargo.toml; \
 		cargo build $(CARGO_BUILD_FLAG); \
 		up_bin="dvga-like-server/target/$(CARGO_PROFILE_DIR)/dvga-like-server"; \
-		waf_bin="target/$(CARGO_PROFILE_DIR)/graphql-waf"; \
+		waf_bin="target/$(CARGO_PROFILE_DIR)/tollgate"; \
 		cores="$$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"; \
 		waf_threads_arg=""; \
 		if [[ "$(WAF_ARGS)" != *"--worker-threads"* ]]; then \
@@ -267,7 +267,7 @@ perf-k6:
 		"$$up_bin" >/tmp/dvga-like-server.log 2>&1 & up_pid="$$!"; \
 		sleep 0.5; \
 		echo "Starting WAF at $(WAF_URL) -> $(UPSTREAM_URL)"; \
-		"$$waf_bin" --upstream "$(UPSTREAM_URL)" $$waf_threads_arg $(WAF_ARGS) >/tmp/graphql-waf.log 2>&1 & waf_pid="$$!"; \
+		"$$waf_bin" --upstream "$(UPSTREAM_URL)" $$waf_threads_arg $(WAF_ARGS) >/tmp/tollgate.log 2>&1 & waf_pid="$$!"; \
 		trap "kill $$waf_pid $$up_pid >/dev/null 2>&1 || true" EXIT INT TERM; \
 		sleep 0.5; \
 		if [[ "$(K6_ULIMIT)" == "1" ]]; then \
@@ -426,7 +426,7 @@ run-dev-gotestwaf-graphql:
 		cargo build $(CARGO_BUILD_FLAG) --manifest-path dvga-like-server/Cargo.toml; \
 		cargo build $(CARGO_BUILD_FLAG); \
 		up_bin="dvga-like-server/target/$(CARGO_PROFILE_DIR)/dvga-like-server"; \
-		waf_bin="target/$(CARGO_PROFILE_DIR)/graphql-waf"; \
+		waf_bin="target/$(CARGO_PROFILE_DIR)/tollgate"; \
 		cores="$$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"; \
 		waf_threads_arg=""; \
 		if [[ "$(RUN_DEV_WAF_ARGS)" != *"--worker-threads"* ]]; then \
@@ -436,7 +436,7 @@ run-dev-gotestwaf-graphql:
 		"$$up_bin" >/tmp/dvga-like-server.log 2>&1 & up_pid="$$!"; \
 		sleep 0.5; \
 		echo "Starting WAF at $(WAF_URL) -> $(UPSTREAM_URL)"; \
-		"$$waf_bin" --upstream "$(UPSTREAM_URL)" $$waf_threads_arg $(RUN_DEV_WAF_ARGS) >/tmp/graphql-waf.log 2>&1 & waf_pid="$$!"; \
+		"$$waf_bin" --upstream "$(UPSTREAM_URL)" $$waf_threads_arg $(RUN_DEV_WAF_ARGS) >/tmp/tollgate.log 2>&1 & waf_pid="$$!"; \
 		trap "kill $$waf_pid $$up_pid >/dev/null 2>&1 || true" EXIT INT TERM; \
 		echo "Waiting for WAF to serve GraphQL POST..."; \
 		for i in $$(seq 1 40); do \
@@ -450,7 +450,7 @@ run-dev-gotestwaf-graphql:
 		if [[ "$$code" != "200" ]]; then \
 			echo "WAF GraphQL endpoint did not become ready (last HTTP $$code)"; \
 			echo "Upstream log: /tmp/dvga-like-server.log"; \
-			echo "WAF log:      /tmp/graphql-waf.log"; \
+			echo "WAF log:      /tmp/tollgate.log"; \
 			exit 2; \
 		fi; \
 		echo "Running GoTestWAF against $(WAF_URL) (testSet=$(GTW_TESTSET) testCase=$(GTW_TESTCASE))"; \

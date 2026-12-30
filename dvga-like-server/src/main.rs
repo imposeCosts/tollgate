@@ -301,4 +301,98 @@ mod tests {
         assert!(res.errors.is_empty(), "{:?}", res.errors);
         res
     }
+
+    fn state() -> State<AppState> {
+        State(AppState {
+            schema: test_schema(),
+        })
+    }
+
+    async fn json_body(res: axum::response::Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await;
+        serde_json::from_slice(&body.unwrap()).unwrap()
+    }
+
+    fn header_map() -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-test", "yes".parse().unwrap());
+        h.insert(
+            "x-binary",
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn scalar_queries_clamp_their_arguments() {
+        let res = schema_execute(
+            "{ ping low: fib(n: -5) high: fib(n: 1000) none: sleepMs(ms: -1) short: sleepMs(ms: 1) }",
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(res.data).unwrap(),
+            serde_json::json!({"ping": "pong", "low": 0, "high": 1_134_903_170, "none": 0, "short": 1})
+        );
+    }
+
+    #[tokio::test]
+    async fn post_handler_passes_headers_to_the_resolver() {
+        use axum::extract::FromRequest;
+        let req = axum::http::Request::post("/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"query":"{ requestMeta { headers { key value } } }"}"#,
+            ))
+            .unwrap();
+        let Ok(req) = GraphQLRequest::from_request(req, &()).await else {
+            panic!("the request was rejected");
+        };
+        let res = graphql_handler(state(), header_map(), req).await;
+        // Values that are not text are left out.
+        assert_eq!(
+            json_body(res.into_response()).await["data"]["requestMeta"]["headers"],
+            serde_json::json!([{"key": "x-test", "value": "yes"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn request_meta_is_empty_without_headers() {
+        let res = schema_execute("{ requestMeta { headers { key } } }").await;
+        let json = serde_json::to_value(res.data).unwrap();
+        assert_eq!(json["requestMeta"]["headers"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn get_handler_runs_the_query_or_explains_what_is_missing() {
+        let get = |query: Option<&str>| {
+            let params = query.map(|q| ("query".to_string(), q.to_string()));
+            let params: HashMap<_, _> = params.into_iter().collect();
+            async move {
+                graphql_get_handler(state(), header_map(), Query(params))
+                    .await
+                    .into_response()
+            }
+        };
+        let ok = get(Some("{ ping }")).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(json_body(ok).await["data"]["ping"], "pong");
+        for query in [None, Some("  ")] {
+            let res = get(query).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                json_body(res).await["errors"][0]["message"],
+                "missing query parameter"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn graphiql_serves_a_playground_for_the_endpoint() {
+        let res = graphiql().await.into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&html).contains("/graphql"));
+    }
 }

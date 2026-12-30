@@ -20,7 +20,14 @@ pub struct GraphqlSecurityConfig {
     pub allow_introspection_header: Option<String>,
     /// Allow GraphQL-over-GET requests (default should typically be false).
     pub allow_get: bool,
+    /// If true, block requests targeting the `/graphiql` path (interactive schema explorer).
+    pub block_graphiql: bool,
     pub max_query_bytes: Option<usize>,
+    /// Maximum number of GraphQL lexer tokens in the query document. Distinct from
+    /// `max_query_bytes`: a compact document can still contain a pathological number of
+    /// tokens (e.g. many short aliases/punctuators), which is what drives parser CPU/heap
+    /// usage rather than raw byte size.
+    pub max_tokens: Option<usize>,
     pub max_depth: Option<usize>,
     pub max_aliases: Option<usize>,
     pub max_directives: Option<usize>,
@@ -41,6 +48,8 @@ pub struct GraphqlSecurityConfig {
     /// Maximum length of any array inside the `variables` JSON value.
     pub max_variables_array_len: Option<usize>,
     pub block_batch: bool,
+    /// Maximum number of operations in a batched JSON request.
+    pub max_batch_operations: Option<usize>,
     /// If true, block requests that look like GraphQL but fail GraphQL parsing.
     pub block_invalid_query: bool,
     /// If true, strip "Did you mean ..." suggestions from GraphQL error messages in JSON responses.
@@ -117,14 +126,20 @@ fn contains_introspection_bytes(haystack: &[u8]) -> bool {
     has_token(haystack, b"__schema") || has_token(haystack, b"__type")
 }
 
-fn extract_query_from_get(req: &Request<Body>) -> Option<String> {
-    let raw = req.uri().query()?;
+/// Every query document in the URL. Repeated `query` parameters are all returned: servers differ
+/// on whether the first or the last one counts.
+fn extract_queries_from_get(req: &Request<Body>) -> Vec<String> {
+    let Some(raw) = req.uri().query() else {
+        return Vec::new();
+    };
 
     // Standard GraphQL over GET: ?query=<document>
-    for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
-        if k == "query" {
-            return Some(v.into_owned());
-        }
+    let queries: Vec<String> = url::form_urlencoded::parse(raw.as_bytes())
+        .filter(|(k, _)| k == "query")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    if !queries.is_empty() {
+        return queries;
     }
 
     // Some tools send the entire GraphQL request JSON in the query string (e.g. ?{"query":"..."}).
@@ -135,38 +150,32 @@ fn extract_query_from_get(req: &Request<Body>) -> Option<String> {
     if decoded.trim_start().starts_with('{') {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&decoded) {
             if let Some(q) = v.get("query").and_then(|q| q.as_str()) {
-                return Some(q.to_string());
+                return vec![q.to_string()];
             }
         }
     }
 
     // Fallback: treat the decoded string as the query document.
-    Some(decoded)
+    vec![decoded]
 }
 
-fn extract_variables_from_get(req: &Request<Body>) -> Option<serde_json::Value> {
-    let raw = req.uri().query()?;
+/// Every parsable `variables` parameter in the URL.
+fn extract_variables_from_get(req: &Request<Body>) -> Vec<serde_json::Value> {
+    let Some(raw) = req.uri().query() else {
+        return Vec::new();
+    };
 
     // Standard GraphQL over GET: ?variables=<json>
-    for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
-        if k == "variables" {
-            if v.trim().is_empty() {
-                return None;
-            }
+    url::form_urlencoded::parse(raw.as_bytes())
+        .filter(|(k, _)| k == "variables")
+        .filter_map(|(_, v)| {
             // variables can be urlencoded JSON
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&v) {
-                return Some(val);
-            }
-            // Some clients double-encode; best-effort decode.
-            let decoded = percent_decode_str(&v).decode_utf8_lossy().to_string();
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&decoded) {
-                return Some(val);
-            }
-            return None;
-        }
-    }
-
-    None
+            serde_json::from_str(&v).ok().or_else(|| {
+                // Some clients double-encode; best-effort decode.
+                serde_json::from_str(&percent_decode_str(&v).decode_utf8_lossy()).ok()
+            })
+        })
+        .collect()
 }
 
 fn content_type(req: &Request<Body>) -> &str {
@@ -176,44 +185,46 @@ fn content_type(req: &Request<Body>) -> &str {
         .unwrap_or("")
 }
 
-fn extract_query_from_body(req: &Request<Body>, inspected_body: &HttpBodyBytes) -> Option<String> {
-    if inspected_body.is_empty() {
+/// The GraphQL operations in a JSON body: one for `{"query": ...}`, every element of a batch
+/// (`[{"query": ...}, ...]`). `None` if the body is not JSON.
+fn json_operations(
+    req: &Request<Body>,
+    inspected_body: &HttpBodyBytes,
+) -> Option<Vec<serde_json::Value>> {
+    let ct = content_type(req);
+    if !(ct.starts_with("application/json") || ct.contains("+json")) {
         return None;
     }
+    match serde_json::from_slice(inspected_body.as_ref()).ok()? {
+        serde_json::Value::Array(batch) => Some(batch),
+        single => Some(vec![single]),
+    }
+}
 
-    // Fast path: application/graphql is the query document itself.
-    let ct = content_type(req);
-    if ct.starts_with("application/graphql") {
-        return std::str::from_utf8(inspected_body.as_ref())
-            .ok()
-            .map(|s| s.to_string());
+/// Every query document in the body.
+fn extract_queries_from_body(req: &Request<Body>, inspected_body: &HttpBodyBytes) -> Vec<String> {
+    if inspected_body.is_empty() {
+        return Vec::new();
     }
 
-    // JSON: {"query": "...", "variables": {...}}.
-    if ct.starts_with("application/json") || ct.contains("+json") {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(inspected_body.as_ref()) {
-            if v.is_array() {
-                // Batched queries: [{query:...}, ...]
-                return None;
-            }
-            return v
-                .get("query")
-                .and_then(|q| q.as_str())
-                .map(|s| s.to_string());
-        }
+    if let Some(operations) = json_operations(req, inspected_body) {
+        return operations
+            .iter()
+            .filter_map(|op| op.get("query")?.as_str())
+            .map(str::to_owned)
+            .collect();
     }
 
-    // Fallback: attempt to parse as utf-8 and treat it as a query-ish payload.
+    // `application/graphql` is the query document itself; treat anything else as one too.
     std::str::from_utf8(inspected_body.as_ref())
-        .ok()
-        .map(|s| s.to_string())
+        .map(|s| vec![s.to_owned()])
+        .unwrap_or_default()
 }
 
 pub fn looks_like_graphql_request(req: &Request<Body>, inspected_body: &HttpBodyBytes) -> bool {
     // Heuristic: if we can extract a "query" from GET or body, treat as GraphQL.
-    extract_query_from_get(req)
-        .or_else(|| extract_query_from_body(req, inspected_body))
-        .is_some()
+    !extract_queries_from_get(req).is_empty()
+        || !extract_queries_from_body(req, inspected_body).is_empty()
 }
 
 /// True when the document is only the `__typename` meta-field (no args, no sub-selections).
@@ -277,7 +288,15 @@ pub fn strip_graphql_field_suggestions(json_body: &[u8]) -> Option<Vec<u8>> {
     // GraphQL errors are typically shaped like:
     // { "errors": [ { "message": "... Did you mean ...?" , ... } ], "data": ... }
     let mut v: serde_json::Value = serde_json::from_slice(json_body).ok()?;
-    let errors = v.get_mut("errors")?.as_array_mut()?;
+    // A batched request is answered with an array of such objects.
+    let responses = match &mut v {
+        serde_json::Value::Array(batch) => batch.as_mut_slice(),
+        single => std::slice::from_mut(single),
+    };
+    let errors = responses
+        .iter_mut()
+        .filter_map(|r| r.get_mut("errors")?.as_array_mut())
+        .flatten();
 
     let mut changed = false;
     for err in errors {
@@ -304,17 +323,15 @@ pub fn strip_graphql_field_suggestions(json_body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&v).ok()
 }
 
-fn is_batched_json(req: &Request<Body>, inspected_body: &HttpBodyBytes) -> bool {
-    if inspected_body.is_empty() {
-        return false;
-    }
+/// Number of elements in a batched JSON request; `None` if the body is not a batch.
+fn batch_len(req: &Request<Body>, inspected_body: &HttpBodyBytes) -> Option<usize> {
     let ct = content_type(req);
     if !(ct.starts_with("application/json") || ct.contains("+json")) {
-        return false;
+        return None;
     }
-    serde_json::from_slice::<serde_json::Value>(inspected_body.as_ref())
-        .map(|v| v.is_array())
-        .unwrap_or(false)
+    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(inspected_body.as_ref())
+        .ok()
+        .map(|batch| batch.len())
 }
 
 #[derive(Default)]
@@ -323,88 +340,114 @@ struct DocStats {
     directives: usize,
 }
 
-fn max_depth_selection_set(
-    set: &SelectionSet<String>,
-    fragments: &HashMap<&str, &graphql_parser::query::FragmentDefinition<String>>,
-    visiting: &mut HashSet<String>,
-) -> usize {
-    fn sel_depth(
-        sel: &Selection<String>,
-        fragments: &HashMap<&str, &graphql_parser::query::FragmentDefinition<String>>,
-        visiting: &mut HashSet<String>,
-    ) -> usize {
-        match sel {
-            Selection::Field(f) => {
-                if f.selection_set.items.is_empty() {
-                    1
-                } else {
-                    1 + max_depth_selection_set(&f.selection_set, fragments, visiting)
-                }
-            }
-            Selection::InlineFragment(f) => {
-                if f.selection_set.items.is_empty() {
-                    1
-                } else {
-                    1 + max_depth_selection_set(&f.selection_set, fragments, visiting)
-                }
-            }
-            Selection::FragmentSpread(sp) => {
-                // Expand fragment spreads to compute depth as-if flattened.
-                // Cycle-safe: if we re-visit a fragment currently in the stack, stop expanding.
-                let name = sp.fragment_name.as_str();
-                if !visiting.insert(name.to_string()) {
-                    return 1;
-                }
+type Fragments<'a> = HashMap<&'a str, &'a SelectionSet<'a, String>>;
 
-                let depth = fragments
-                    .get(name)
-                    .map(|frag| max_depth_selection_set(&frag.selection_set, fragments, visiting))
-                    .unwrap_or(0);
-
-                visiting.remove(name);
-                // Count the spread itself as 1 depth + fragment selection depth (if any).
-                if depth == 0 {
-                    1
-                } else {
-                    1 + depth
-                }
-            }
-        }
+fn operation_selection_set<'a>(
+    op: &'a OperationDefinition<'a, String>,
+) -> &'a SelectionSet<'a, String> {
+    match op {
+        OperationDefinition::Query(q) => &q.selection_set,
+        OperationDefinition::Mutation(m) => &m.selection_set,
+        OperationDefinition::Subscription(s) => &s.selection_set,
+        OperationDefinition::SelectionSet(s) => s,
     }
-
-    set.items
-        .iter()
-        .map(|s| sel_depth(s, fragments, visiting))
-        .max()
-        .unwrap_or(0)
 }
 
-fn max_depth_document(doc: &Document<String>) -> usize {
-    let mut fragments: HashMap<&str, &graphql_parser::query::FragmentDefinition<String>> =
-        HashMap::new();
-    for def in &doc.definitions {
-        if let Definition::Fragment(f) = def {
-            fragments.insert(f.name.as_str(), f);
+fn collect_fragments<'a>(doc: &'a Document<'a, String>) -> Fragments<'a> {
+    doc.definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::Fragment(f) => Some((f.name.as_str(), &f.selection_set)),
+            Definition::Operation(_) => None,
+        })
+        .collect()
+}
+
+/// Fragment names ordered so that each comes after the fragments it spreads (except inside a
+/// cycle, where one spread has to come first).
+///
+/// Measuring fragments once each in this order, and looking the results up at every spread, keeps
+/// the work linear in the document size. Expanding spreads instead is exponential: a few hundred
+/// bytes of `fragment A { ...B ...B } fragment B { ...C ...C } ...` can hold a CPU for minutes.
+/// The traversal uses its own stack, so a long chain of fragments cannot overflow the thread's.
+fn fragments_in_dependency_order<'a>(
+    doc: &'a Document<'a, String>,
+    fragments: &Fragments<'a>,
+) -> Vec<&'a str> {
+    fn spreads<'a>(set: &'a SelectionSet<'a, String>, out: &mut Vec<&'a str>) {
+        for sel in &set.items {
+            match sel {
+                Selection::Field(f) => spreads(&f.selection_set, out),
+                Selection::InlineFragment(f) => spreads(&f.selection_set, out),
+                Selection::FragmentSpread(sp) => out.push(sp.fragment_name.as_str()),
+            }
         }
     }
 
-    let mut depth = 0usize;
+    let mut order = Vec::with_capacity(fragments.len());
+    let mut seen = HashSet::new();
+    // (fragment, its spreads that are still to be visited)
+    let mut stack: Vec<(&str, Vec<&str>)> = Vec::new();
+    let visit = |name: &'a str, seen: &mut HashSet<&'a str>| {
+        let set = fragments.get(name)?;
+        seen.insert(name).then(|| {
+            let mut pending = Vec::new();
+            spreads(set, &mut pending);
+            (name, pending)
+        })
+    };
+
     for def in &doc.definitions {
-        if let Definition::Operation(op) = def {
-            let set = match op {
-                graphql_parser::query::OperationDefinition::Query(q) => &q.selection_set,
-                graphql_parser::query::OperationDefinition::Mutation(m) => &m.selection_set,
-                graphql_parser::query::OperationDefinition::Subscription(s) => &s.selection_set,
-                graphql_parser::query::OperationDefinition::SelectionSet(s) => s,
-            };
-            depth = depth.max(max_depth_selection_set(
-                set,
-                &fragments,
-                &mut HashSet::new(),
-            ));
+        let Definition::Fragment(f) = def else {
+            continue;
+        };
+        stack.extend(visit(f.name.as_str(), &mut seen));
+        while let Some((name, pending)) = stack.last_mut() {
+            if let Some(next) = pending.pop() {
+                stack.extend(visit(next, &mut seen));
+            } else {
+                order.push(*name);
+                stack.pop();
+            }
         }
     }
-    depth
+    order
+}
+
+/// Nesting depth with fragment spreads counted as if they were written out. A spread of an
+/// undefined fragment, or one that closes a cycle, counts as 1.
+fn max_depth_document<'a>(doc: &'a Document<'a, String>) -> usize {
+    fn set_depth(set: &SelectionSet<String>, known: &HashMap<&str, usize>) -> usize {
+        set.items
+            .iter()
+            .map(|sel| {
+                1 + match sel {
+                    Selection::Field(f) => set_depth(&f.selection_set, known),
+                    Selection::InlineFragment(f) => set_depth(&f.selection_set, known),
+                    Selection::FragmentSpread(sp) => {
+                        known.get(sp.fragment_name.as_str()).copied().unwrap_or(0)
+                    }
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    let fragments = collect_fragments(doc);
+    let mut known = HashMap::new();
+    for name in fragments_in_dependency_order(doc, &fragments) {
+        let depth = set_depth(fragments[name], &known);
+        known.insert(name, depth);
+    }
+
+    doc.definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::Operation(op) => Some(set_depth(operation_selection_set(op), &known)),
+            Definition::Fragment(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn count_aliases_and_directives(doc: &Document<String>) -> DocStats {
@@ -451,20 +494,13 @@ fn count_aliases_and_directives(doc: &Document<String>) -> DocStats {
     out
 }
 
-fn compute_cost(doc: &Document<String>, cfg: &GraphqlSecurityConfig) -> f64 {
+fn compute_cost<'a>(doc: &'a Document<'a, String>, cfg: &GraphqlSecurityConfig) -> f64 {
     // Configurable, schema-agnostic complexity model inspired by graphql-armor's cost-limit plugin:
     // - Scalars cost `scalar_cost`
     // - Objects (fields with sub-selection) cost `object_cost`
     // - Each nesting level multiplies child cost by `depth_cost_factor` (unless flatten_fragments=true)
-    // - Fragment spreads are expanded (cycle-safe). Re-visits add `fragment_recursion_cost`.
-
-    let mut fragments: HashMap<&str, &graphql_parser::query::FragmentDefinition<String>> =
-        HashMap::new();
-    for def in &doc.definitions {
-        if let Definition::Fragment(f) = def {
-            fragments.insert(f.name.as_str(), f);
-        }
-    }
+    // - Fragment spreads cost what the fragment costs. One that closes a cycle costs
+    //   `fragment_recursion_cost`.
 
     fn is_introspection_field(name: &str) -> bool {
         name == "__schema" || name == "__type"
@@ -473,13 +509,12 @@ fn compute_cost(doc: &Document<String>, cfg: &GraphqlSecurityConfig) -> f64 {
     fn walk_selection_set(
         set: &SelectionSet<String>,
         cfg: &GraphqlSecurityConfig,
-        fragments: &HashMap<&str, &graphql_parser::query::FragmentDefinition<String>>,
-        visiting: &mut HashSet<String>,
-        depth: usize,
+        fragments: &Fragments,
+        known: &HashMap<&str, f64>,
     ) -> f64 {
         let mut total = 0.0f64;
         for sel in &set.items {
-            total += walk_selection(sel, cfg, fragments, visiting, depth);
+            total += walk_selection(sel, cfg, fragments, known);
         }
         total
     }
@@ -487,9 +522,8 @@ fn compute_cost(doc: &Document<String>, cfg: &GraphqlSecurityConfig) -> f64 {
     fn walk_selection(
         sel: &Selection<String>,
         cfg: &GraphqlSecurityConfig,
-        fragments: &HashMap<&str, &graphql_parser::query::FragmentDefinition<String>>,
-        visiting: &mut HashSet<String>,
-        depth: usize,
+        fragments: &Fragments,
+        known: &HashMap<&str, f64>,
     ) -> f64 {
         match sel {
             Selection::Field(f) => {
@@ -506,7 +540,7 @@ fn compute_cost(doc: &Document<String>, cfg: &GraphqlSecurityConfig) -> f64 {
 
                 if has_children {
                     for child in &f.selection_set.items {
-                        let child_cost = walk_selection(child, cfg, fragments, visiting, depth + 1);
+                        let child_cost = walk_selection(child, cfg, fragments, known);
                         if cfg.cost_flatten_fragments {
                             cost += child_cost;
                         } else {
@@ -514,61 +548,69 @@ fn compute_cost(doc: &Document<String>, cfg: &GraphqlSecurityConfig) -> f64 {
                         }
                     }
                 }
+
+                // List-size multiplier: a `first`/`last` pagination argument tells us how many
+                // times this field's (and its children's) cost is expected to fan out --
+                // without this, `posts(first: 999999) { ... }` costs the same as
+                // `posts(first: 1) { ... }`, letting an attacker bypass max_cost entirely by
+                // requesting a huge page size. Mirrors graphql-armor's cost-limit plugin: only
+                // the first matching `first`/`last` argument counts, and it must be a literal
+                // integer (a variable-backed page size can't be sized statically here).
+                for (name, value) in &f.arguments {
+                    if name == "first" || name == "last" {
+                        if let graphql_parser::query::Value::Int(n) = value {
+                            if let Some(n) = n.as_i64() {
+                                let multiplier = (n as f64).max(1.0);
+                                cost *= multiplier;
+                            }
+                        }
+                        break;
+                    }
+                }
+
                 cost
             }
             Selection::InlineFragment(f) => {
                 // Inline fragments do not add base cost in this model; only their contents.
-                walk_selection_set(&f.selection_set, cfg, fragments, visiting, depth)
+                walk_selection_set(&f.selection_set, cfg, fragments, known)
             }
             Selection::FragmentSpread(sp) => {
                 let name = sp.fragment_name.as_str();
-                if !visiting.insert(name.to_string()) {
-                    return cfg.cost_fragment_recursion_cost as f64;
+                match known.get(name) {
+                    Some(cost) => *cost,
+                    None if fragments.contains_key(name) => cfg.cost_fragment_recursion_cost as f64,
+                    None => 0.0, // undefined fragment
                 }
-                let cost = fragments
-                    .get(name)
-                    .map(|frag| {
-                        walk_selection_set(&frag.selection_set, cfg, fragments, visiting, depth)
-                    })
-                    .unwrap_or(0.0);
-                visiting.remove(name);
-                cost
             }
         }
+    }
+
+    let fragments = collect_fragments(doc);
+    let mut known = HashMap::new();
+    for name in fragments_in_dependency_order(doc, &fragments) {
+        let cost = walk_selection_set(fragments[name], cfg, &fragments, &known);
+        known.insert(name, cost);
     }
 
     let mut total = 0.0f64;
     for def in &doc.definitions {
         if let Definition::Operation(op) = def {
-            let set = match op {
-                graphql_parser::query::OperationDefinition::Query(q) => &q.selection_set,
-                graphql_parser::query::OperationDefinition::Mutation(m) => &m.selection_set,
-                graphql_parser::query::OperationDefinition::Subscription(s) => &s.selection_set,
-                graphql_parser::query::OperationDefinition::SelectionSet(s) => s,
-            };
-            total += walk_selection_set(set, cfg, &fragments, &mut HashSet::new(), 0);
+            total += walk_selection_set(operation_selection_set(op), cfg, &fragments, &known);
         }
     }
     total
 }
 
+/// The `variables` of every operation in a JSON body.
 fn extract_variables_from_body(
     req: &Request<Body>,
     inspected_body: &HttpBodyBytes,
-) -> Option<serde_json::Value> {
-    if inspected_body.is_empty() {
-        return None;
-    }
-    let ct = content_type(req);
-    if !(ct.starts_with("application/json") || ct.contains("+json")) {
-        return None;
-    }
-    let v = serde_json::from_slice::<serde_json::Value>(inspected_body.as_ref()).ok()?;
-    if v.is_array() {
-        // batched handled elsewhere
-        return None;
-    }
-    v.get("variables").cloned()
+) -> Vec<serde_json::Value> {
+    json_operations(req, inspected_body)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|op| op.get("variables").cloned())
+        .collect()
 }
 
 #[derive(Default)]
@@ -606,6 +648,136 @@ fn variables_stats(v: &serde_json::Value) -> VariablesStats {
     out
 }
 
+/// Counts GraphQL lexer tokens in a query document, following the GraphQL spec's lexical
+/// grammar closely enough for a security limit: ignored tokens (whitespace, commas, the UTF-8
+/// BOM, `#` comments) are skipped, and each Name / Int / Float / String / BlockString /
+/// Punctuator is counted once -- mirroring how graphql-armor's `max-tokens` plugin counts
+/// `Lexer.advance()` calls. This intentionally works on the raw string rather than the parsed
+/// AST, so it still bounds parser work even on documents crafted to be expensive (or to hang)
+/// during parsing.
+fn count_graphql_tokens(query: &str) -> usize {
+    let bytes = query.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut count = 0usize;
+
+    fn is_name_start(b: u8) -> bool {
+        b == b'_' || b.is_ascii_alphabetic()
+    }
+    fn is_name_continue(b: u8) -> bool {
+        b == b'_' || b.is_ascii_alphanumeric()
+    }
+
+    while i < len {
+        let b = bytes[i];
+
+        // Ignored tokens: whitespace, commas, UTF-8 BOM.
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' {
+            i += 1;
+            continue;
+        }
+        if b == 0xEF && bytes.get(i + 1) == Some(&0xBB) && bytes.get(i + 2) == Some(&0xBF) {
+            i += 3;
+            continue;
+        }
+
+        // Comments: '#' to end of line.
+        if b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block string: """...""" (one token, regardless of contents).
+        if b == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+            count += 1;
+            i += 3;
+            while i < len {
+                if bytes[i] == b'\\'
+                    && bytes.get(i + 1) == Some(&b'"')
+                    && bytes.get(i + 2) == Some(&b'"')
+                    && bytes.get(i + 3) == Some(&b'"')
+                {
+                    // Escaped triple-quote does not terminate the block string.
+                    i += 4;
+                    continue;
+                }
+                if bytes[i] == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+                    i += 3;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // String value: "..." (one token, regardless of contents).
+        if b == b'"' {
+            count += 1;
+            i += 1;
+            while i < len && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < len {
+                i += 1; // closing quote
+            }
+            continue;
+        }
+
+        // Name: /[_A-Za-z][_0-9A-Za-z]*/
+        if is_name_start(b) {
+            count += 1;
+            i += 1;
+            while i < len && is_name_continue(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Int/Float value.
+        if b.is_ascii_digit() || (b == b'-' && bytes.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+            count += 1;
+            i += 1;
+            while i < len
+                && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Spread punctuator: "..."
+        if b == b'.' && bytes.get(i + 1) == Some(&b'.') && bytes.get(i + 2) == Some(&b'.') {
+            count += 1;
+            i += 3;
+            continue;
+        }
+
+        // Single-byte punctuators: ! $ & ( ) : = @ [ ] { | }
+        if matches!(
+            b,
+            b'!' | b'$' | b'&' | b'(' | b')' | b':' | b'=' | b'@' | b'[' | b']' | b'{' | b'|' | b'}'
+        ) {
+            count += 1;
+            i += 1;
+            continue;
+        }
+
+        // Unrecognized byte (stray punctuation, multi-byte UTF-8 continuation bytes outside a
+        // string, etc.) -- skip without counting. The parser itself will reject genuinely
+        // invalid syntax; this is a coarse security limit, not a spec-perfect lexer.
+        i += 1;
+    }
+
+    count
+}
+
 pub fn evaluate_graphql_security(
     cfg: &GraphqlSecurityConfig,
     req: &Request<Body>,
@@ -614,6 +786,13 @@ pub fn evaluate_graphql_security(
     if !cfg.enabled {
         return Ok(GraphqlMatch::no_match());
     }
+
+    if cfg.block_graphiql && req.uri().path().eq_ignore_ascii_case("/graphiql") {
+        return Ok(GraphqlMatch::matched("graphql_graphiql_blocked"));
+    }
+
+    let url_queries = extract_queries_from_get(req);
+    let body_queries = extract_queries_from_body(req, inspected_body);
 
     // Introspection: check before the GraphQL-over-GET gate so GET introspection is reported as
     // `graphql_introspection_blocked` (not masked by `graphql_get_disabled`).
@@ -630,10 +809,13 @@ pub fn evaluate_graphql_security(
             }
         }
 
-        if let Some(q) = extract_query_from_get(req) {
-            if contains_introspection_bytes(q.as_bytes()) {
-                return Ok(GraphqlMatch::matched("graphql_introspection_blocked"));
-            }
+        // Decoded queries too: JSON can spell `__schema` as `\u005f_schema`.
+        if url_queries
+            .iter()
+            .chain(&body_queries)
+            .any(|q| contains_introspection_bytes(q.as_bytes()))
+        {
+            return Ok(GraphqlMatch::matched("graphql_introspection_blocked"));
         }
         if contains_introspection_bytes(inspected_body.as_ref()) {
             return Ok(GraphqlMatch::matched("graphql_introspection_blocked"));
@@ -644,18 +826,18 @@ pub fn evaluate_graphql_security(
     if req.method() == http::Method::GET && !cfg.allow_get {
         // Only block GET when it plausibly carries a GraphQL operation.
         // (Avoid breaking random GET traffic that just happens to pass through the proxy.)
-        if let Some(q) = extract_query_from_get(req) {
-            if !is_typename_health_probe(&q) {
-                return Ok(GraphqlMatch::matched("graphql_get_disabled"));
-            }
+        if url_queries.iter().any(|q| !is_typename_health_probe(q)) {
+            return Ok(GraphqlMatch::matched("graphql_get_disabled"));
         }
     }
 
     // Variables limits: inspect variables from GET (?variables=) or JSON body {"variables": ...}
     // Apply before parsing the query document so a huge variables blob can't bypass cheap checks.
+    // Which source the upstream reads is unknown, so all of them must be within the limits.
     let variables = extract_variables_from_get(req)
-        .or_else(|| extract_variables_from_body(req, inspected_body));
-    if let Some(vars) = variables {
+        .into_iter()
+        .chain(extract_variables_from_body(req, inspected_body));
+    for vars in variables {
         let st = variables_stats(&vars);
 
         if let Some(max_b) = cfg.max_variables_bytes {
@@ -680,37 +862,59 @@ pub fn evaluate_graphql_security(
         }
     }
 
-    if cfg.block_batch && is_batched_json(req, inspected_body) {
-        return Ok(GraphqlMatch::matched("graphql_batch_blocked"));
+    if cfg.block_batch || cfg.max_batch_operations.is_some() {
+        if let Some(len) = batch_len(req, inspected_body) {
+            if cfg.block_batch {
+                return Ok(GraphqlMatch::matched("graphql_batch_blocked"));
+            }
+            if cfg.max_batch_operations.is_some_and(|max| len > max) {
+                return Ok(GraphqlMatch::matched("graphql_batch_too_large"));
+            }
+        }
     }
 
-    let query =
-        extract_query_from_get(req).or_else(|| extract_query_from_body(req, inspected_body));
-    let Some(query) = query else {
-        return Ok(GraphqlMatch::no_match());
-    };
+    // Check the URL and the body: a harmless `?query={__typename}` must not hide the body that the
+    // upstream may execute instead.
+    for query in url_queries.into_iter().chain(body_queries) {
+        let m = evaluate_query(cfg, &query);
+        if m.matched {
+            return Ok(m);
+        }
+    }
+    Ok(GraphqlMatch::no_match())
+}
 
+/// Applies the structural limits to one query document.
+fn evaluate_query(cfg: &GraphqlSecurityConfig, query: &str) -> GraphqlMatch {
     if let Some(max_bytes) = cfg.max_query_bytes {
         if query.len() > max_bytes {
-            return Ok(GraphqlMatch::matched("graphql_query_too_large"));
+            return GraphqlMatch::matched("graphql_query_too_large");
+        }
+    }
+
+    // Token count is checked on the raw string (not the parsed AST) so it still bounds parser
+    // work even on documents crafted to be expensive -- or to hang -- during parsing.
+    if let Some(max_tokens) = cfg.max_tokens {
+        if count_graphql_tokens(query) > max_tokens {
+            return GraphqlMatch::matched("graphql_max_tokens_exceeded");
         }
     }
 
     // Parse and compute stats for depth/aliases/directives.
-    let doc = match graphql_parser::parse_query::<String>(&query) {
+    let doc = match graphql_parser::parse_query::<String>(query) {
         Ok(d) => d,
         Err(_) => {
             if cfg.block_invalid_query {
-                return Ok(GraphqlMatch::matched("graphql_invalid_query"));
+                return GraphqlMatch::matched("graphql_invalid_query");
             }
-            return Ok(GraphqlMatch::no_match());
+            return GraphqlMatch::no_match();
         }
     };
 
     if let Some(max_depth) = cfg.max_depth {
         let depth = max_depth_document(&doc);
         if depth > max_depth {
-            return Ok(GraphqlMatch::matched("graphql_depth_exceeded"));
+            return GraphqlMatch::matched("graphql_depth_exceeded");
         }
     }
 
@@ -718,24 +922,24 @@ pub fn evaluate_graphql_security(
 
     if let Some(max_aliases) = cfg.max_aliases {
         if stats.aliases > max_aliases {
-            return Ok(GraphqlMatch::matched("graphql_aliases_exceeded"));
+            return GraphqlMatch::matched("graphql_aliases_exceeded");
         }
     }
 
     if let Some(max_directives) = cfg.max_directives {
         if stats.directives > max_directives {
-            return Ok(GraphqlMatch::matched("graphql_directives_exceeded"));
+            return GraphqlMatch::matched("graphql_directives_exceeded");
         }
     }
 
     if let Some(max_cost) = cfg.max_cost {
         let cost = compute_cost(&doc, cfg);
         if cost > max_cost as f64 {
-            return Ok(GraphqlMatch::matched("graphql_cost_exceeded"));
+            return GraphqlMatch::matched("graphql_cost_exceeded");
         }
     }
 
-    Ok(GraphqlMatch::no_match())
+    GraphqlMatch::no_match()
 }
 
 #[cfg(test)]
@@ -750,7 +954,9 @@ mod tests {
             block_introspection: false,
             allow_introspection_header: None,
             allow_get: false,
+            block_graphiql: false,
             max_query_bytes: None,
+            max_tokens: None,
             max_depth: None,
             max_aliases: None,
             max_directives: None,
@@ -766,6 +972,7 @@ mod tests {
             max_variables_keys: None,
             max_variables_array_len: None,
             block_batch: false,
+            max_batch_operations: None,
             block_invalid_query: false,
             block_field_suggestions: true,
             max_response_bytes: 256 * 1024,
@@ -1174,5 +1381,780 @@ mod tests {
     #[test]
     fn introspection_token_boundary_still_excludes_typename() {
         assert!(!contains_introspection_bytes(b"{ __typename }"));
+    }
+
+    // -- count_graphql_tokens ------------------------------------------------------------
+
+    #[test]
+    fn token_count_ignores_whitespace_and_commas() {
+        assert_eq!(count_graphql_tokens("{a,b,c}"), 5); // { a b c }
+        assert_eq!(count_graphql_tokens("{ a ,  b\n\t, c }"), 5);
+    }
+
+    #[test]
+    fn token_count_ignores_comments() {
+        // The comment (including the "__schema" text inside it) contributes no tokens.
+        assert_eq!(count_graphql_tokens("{ a # comment __schema\n b }"), 4); // { a b }
+    }
+
+    #[test]
+    fn token_count_counts_string_and_block_string_values_as_one_token() {
+        assert_eq!(count_graphql_tokens(r#"{ a(x: "hello world") }"#), 8); // { a ( x : STR ) }
+        assert_eq!(
+            count_graphql_tokens("{ a(x: \"\"\"hello\nworld\"\"\") }"),
+            8
+        );
+    }
+
+    #[test]
+    fn token_count_counts_spread_as_single_punctuator() {
+        // { ...Frag } => { , ... , Frag , }
+        assert_eq!(count_graphql_tokens("{ ...Frag }"), 4);
+    }
+
+    #[test]
+    fn token_count_matches_simple_query() {
+        assert_eq!(count_graphql_tokens("query { ping }"), 4);
+    }
+
+    // -- max_tokens ------------------------------------------------------------------------
+
+    #[test]
+    fn enforces_max_tokens() {
+        let cfg = GraphqlSecurityConfig {
+            max_tokens: Some(3),
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/graphql"));
+        // "query { ping }" is 4 tokens: query { ping }
+        let body = bytes("query { ping }");
+        let m = evaluate_graphql_security(&cfg, &r, &body).unwrap();
+        assert!(m.matched);
+        assert_eq!(m.reason, Some("graphql_max_tokens_exceeded"));
+    }
+
+    #[test]
+    fn allows_query_within_max_tokens_budget() {
+        let cfg = GraphqlSecurityConfig {
+            max_tokens: Some(10),
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/graphql"));
+        let body = bytes("query { ping }");
+        let m = evaluate_graphql_security(&cfg, &r, &body).unwrap();
+        assert!(!m.matched);
+    }
+
+    #[test]
+    fn max_tokens_can_flag_compact_queries_that_pass_byte_limit() {
+        // A query with many short aliases can stay well under a byte budget while still
+        // containing a large number of tokens -- this is exactly the gap max_tokens closes
+        // that max_query_bytes alone cannot.
+        let cfg = GraphqlSecurityConfig {
+            max_query_bytes: Some(1000),
+            max_tokens: Some(20),
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/graphql"));
+        let mut q = String::from("{");
+        for i in 0..100 {
+            q.push_str(&format!("a{i}:x "));
+        }
+        q.push('}');
+        assert!(q.len() < 1000);
+        let body = bytes(&q);
+        let m = evaluate_graphql_security(&cfg, &r, &body).unwrap();
+        assert!(m.matched);
+        assert_eq!(m.reason, Some("graphql_max_tokens_exceeded"));
+    }
+
+    // -- cost-limit first/last pagination multiplier ----------------------------------------
+
+    #[test]
+    fn cost_limit_multiplies_by_first_argument() {
+        // Without accounting for `first`, `items(first: 1000) { name }` costs the same as
+        // `items(first: 1) { name }` (object_cost=2 + depth_factor=1.5 * scalar_cost=1 = 3.5),
+        // letting an attacker bypass max_cost by requesting a huge page size. With the
+        // multiplier applied this must exceed a modest max_cost.
+        let cfg = GraphqlSecurityConfig {
+            max_cost: Some(50),
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/graphql"));
+        let body = bytes("query { items(first: 1000) { name } }");
+        let m = evaluate_graphql_security(&cfg, &r, &body).unwrap();
+        assert!(m.matched);
+        assert_eq!(m.reason, Some("graphql_cost_exceeded"));
+    }
+
+    #[test]
+    fn cost_limit_without_first_argument_stays_low() {
+        // Control case: the same shape query without a `first` argument stays well under the
+        // same max_cost, confirming the multiplier (not some other change) drives the block.
+        let cfg = GraphqlSecurityConfig {
+            max_cost: Some(50),
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/graphql"));
+        let body = bytes("query { items { name } }");
+        let m = evaluate_graphql_security(&cfg, &r, &body).unwrap();
+        assert!(!m.matched);
+    }
+
+    #[test]
+    fn cost_limit_first_argument_as_variable_does_not_crash_or_multiply() {
+        // A variable-backed page size (`first: $n`) can't be sized statically at this layer;
+        // it must not panic and must not be treated as a multiplier.
+        let cfg = GraphqlSecurityConfig {
+            max_cost: Some(50),
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/graphql"));
+        let body = bytes("query($n: Int) { items(first: $n) { name } }");
+        let m = evaluate_graphql_security(&cfg, &r, &body).unwrap();
+        assert!(!m.matched);
+    }
+
+    // -- block_graphiql ----------------------------------------------------------------------
+
+    #[test]
+    fn block_graphiql_blocks_when_enabled() {
+        let cfg = GraphqlSecurityConfig {
+            block_graphiql: true,
+            ..cfg_base()
+        };
+        let r = req(Method::GET, "/graphiql", None);
+        let m = evaluate_graphql_security(&cfg, &r, &HttpBodyBytes::new()).unwrap();
+        assert!(m.matched);
+        assert_eq!(m.reason, Some("graphql_graphiql_blocked"));
+    }
+
+    #[test]
+    fn block_graphiql_is_case_insensitive() {
+        let cfg = GraphqlSecurityConfig {
+            block_graphiql: true,
+            ..cfg_base()
+        };
+        let r = req(Method::GET, "/GraphiQL", None);
+        let m = evaluate_graphql_security(&cfg, &r, &HttpBodyBytes::new()).unwrap();
+        assert!(m.matched);
+        assert_eq!(m.reason, Some("graphql_graphiql_blocked"));
+    }
+
+    #[test]
+    fn block_graphiql_allows_when_disabled_by_default() {
+        let cfg = cfg_base(); // block_graphiql: false
+        let r = req(Method::GET, "/graphiql", None);
+        let m = evaluate_graphql_security(&cfg, &r, &HttpBodyBytes::new()).unwrap();
+        assert!(!m.matched);
+    }
+
+    #[test]
+    fn block_graphiql_does_not_affect_other_paths() {
+        let cfg = GraphqlSecurityConfig {
+            block_graphiql: true,
+            ..cfg_base()
+        };
+        let r = req(Method::GET, "/graphql?query=%7Bping%7D", None);
+        let m = evaluate_graphql_security(&cfg, &r, &HttpBodyBytes::new()).unwrap();
+        // allow_get defaults to false in cfg_base, so this is blocked for a different reason
+        // (GET disabled), not graphiql -- confirms the graphiql check is path-scoped.
+        assert!(m.matched);
+        assert_eq!(m.reason, Some("graphql_get_disabled"));
+    }
+
+    fn reason(cfg: &GraphqlSecurityConfig, r: &Request<Body>, body: &str) -> Option<&'static str> {
+        let m = evaluate_graphql_security(cfg, r, &bytes(body)).unwrap();
+        assert_eq!(m.matched, m.reason.is_some());
+        m.reason
+    }
+
+    fn graphql_post(cfg: &GraphqlSecurityConfig, query: &str) -> Option<&'static str> {
+        let r = req(Method::POST, "/graphql", Some("application/graphql"));
+        reason(cfg, &r, query)
+    }
+
+    fn cost(query: &str, cfg: &GraphqlSecurityConfig) -> f64 {
+        compute_cost(&graphql_parser::parse_query::<String>(query).unwrap(), cfg)
+    }
+
+    fn depth(query: &str) -> usize {
+        max_depth_document(&graphql_parser::parse_query::<String>(query).unwrap())
+    }
+
+    #[test]
+    fn get_query_comes_from_the_parameter_a_json_blob_or_the_raw_string() {
+        let get = |uri: &str| {
+            extract_queries_from_get(&req(Method::GET, uri, None))
+                .into_iter()
+                .next()
+        };
+        assert_eq!(get("/graphql"), None);
+        assert_eq!(get("/graphql?a=1&query=%7Bping%7D").unwrap(), "{ping}");
+        assert_eq!(
+            get("/graphql?%7B%22query%22%3A%22%7Bping%7D%22%7D").unwrap(),
+            "{ping}"
+        );
+        // JSON without a string `query`, or something that only looks like JSON.
+        assert_eq!(
+            get("/graphql?%7B%22query%22%3A1%7D").unwrap(),
+            "{\"query\":1}"
+        );
+        assert_eq!(get("/graphql?%7Bping%7D").unwrap(), "{ping}");
+        assert_eq!(get("/graphql?ping").unwrap(), "ping");
+    }
+
+    #[test]
+    fn get_variables_accept_plain_and_double_encoded_json() {
+        let get = |uri: &str| {
+            extract_variables_from_get(&req(Method::GET, uri, None))
+                .into_iter()
+                .next()
+        };
+        let one = serde_json::json!({"a": 1});
+        assert_eq!(
+            get("/graphql?variables=%7B%22a%22%3A1%7D"),
+            Some(one.clone())
+        );
+        assert_eq!(
+            get("/graphql?query=x&variables=%257B%2522a%2522%253A1%257D"),
+            Some(one)
+        );
+        assert_eq!(get("/graphql?variables="), None);
+        assert_eq!(get("/graphql?variables=nope"), None);
+        assert_eq!(get("/graphql?query=x"), None);
+        assert_eq!(get("/graphql"), None);
+    }
+
+    #[test]
+    fn enforces_variable_limits_on_get() {
+        let cfg = GraphqlSecurityConfig {
+            allow_get: true,
+            max_variables_keys: Some(1),
+            max_variables_array_len: Some(2),
+            max_variables_depth: Some(3),
+            max_variables_bytes: Some(100),
+            ..cfg_base()
+        };
+        let with = |vars: &str| {
+            let uri = format!(
+                "/graphql?query=%7Bping%7D&variables={}",
+                percent_encoding::utf8_percent_encode(vars, percent_encoding::NON_ALPHANUMERIC)
+            );
+            reason(&cfg, &req(Method::GET, &uri, None), "")
+        };
+        assert_eq!(with(r#"{"a":[1,2]}"#), None);
+        assert_eq!(
+            with(r#"{"a":1,"b":2}"#),
+            Some("graphql_variables_keys_exceeded")
+        );
+        assert_eq!(with("[1,2,3]"), Some("graphql_variables_array_exceeded"));
+        assert_eq!(with("[[[1]]]"), Some("graphql_variables_depth_exceeded"));
+        assert_eq!(
+            with(&format!("\"{}\"", "x".repeat(200))),
+            Some("graphql_variables_too_large")
+        );
+    }
+
+    #[test]
+    fn body_query_depends_on_the_content_type() {
+        let body = |ct: Option<&str>, b: &[u8]| {
+            extract_queries_from_body(
+                &req(Method::POST, "/graphql", ct),
+                &HttpBodyBytes::copy_from_slice(b),
+            )
+            .into_iter()
+            .next()
+        };
+        assert_eq!(body(None, b""), None);
+        assert_eq!(
+            body(Some("application/graphql"), b"{ping}").unwrap(),
+            "{ping}"
+        );
+        assert_eq!(body(Some("application/graphql"), b"\xff"), None);
+        assert_eq!(
+            body(Some("application/vnd.api+json"), br#"{"query":"{ping}"}"#).unwrap(),
+            "{ping}"
+        );
+        assert_eq!(body(Some("application/json"), b"[]"), None);
+        assert_eq!(body(Some("application/json"), b"{}"), None);
+        assert_eq!(body(Some("application/json"), b"{oops").unwrap(), "{oops");
+        assert_eq!(body(Some("text/plain"), b"{ping}").unwrap(), "{ping}");
+        assert_eq!(body(Some("text/plain"), b"\xff"), None);
+    }
+
+    #[test]
+    fn body_variables_need_a_json_object() {
+        let vars = |ct: Option<&str>, b: &str| {
+            extract_variables_from_body(&req(Method::POST, "/graphql", ct), &bytes(b))
+                .into_iter()
+                .next()
+        };
+        let json = Some("application/json");
+        assert_eq!(vars(json, r#"{"variables":1}"#), Some(serde_json::json!(1)));
+        assert_eq!(vars(json, ""), None);
+        assert_eq!(vars(json, "{"), None);
+        assert_eq!(vars(json, "[]"), None);
+        assert_eq!(vars(None, r#"{"variables":1}"#), None);
+    }
+
+    #[test]
+    fn recognises_graphql_requests() {
+        let get = req(Method::GET, "/x", None);
+        assert!(!looks_like_graphql_request(&get, &bytes("")));
+        assert!(looks_like_graphql_request(&get, &bytes("{ping}")));
+        let query = req(Method::GET, "/x?query=%7Bping%7D", None);
+        assert!(looks_like_graphql_request(&query, &bytes("")));
+    }
+
+    #[test]
+    fn only_a_bare_typename_counts_as_a_health_probe() {
+        for q in [
+            "{__typename}",
+            "query { __typename }",
+            "mutation { __typename }",
+            "subscription { __typename }",
+        ] {
+            assert!(is_typename_health_probe(q), "{q}");
+        }
+        for q in [
+            "{",
+            "{ping}",
+            "{__typename ping}",
+            "{a: __typename}",
+            "{__typename(a: 1)}",
+            "{__typename @x}",
+            "{__typename { a }}",
+            "{... { __typename }}",
+            "query ($a: Int) { __typename }",
+            "query @x { __typename }",
+            "mutation ($a: Int) { __typename }",
+            "mutation @x { __typename }",
+            "subscription ($a: Int) { __typename }",
+            "subscription @x { __typename }",
+            "{__typename} {__typename}",
+            "fragment F on T { __typename }",
+        ] {
+            assert!(!is_typename_health_probe(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn strips_only_suggestion_text() {
+        let strip = |s: &str| {
+            strip_graphql_field_suggestions(s.as_bytes())
+                .map(|b| serde_json::from_slice::<serde_json::Value>(&b).unwrap())
+        };
+        let v = strip(
+            r#"{"errors":[{"message":"Bad. Did you mean \"a\"?"},{"message":"did you mean b?"},{"code":1},{"message":2},{"message":"plain"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(v["errors"][0]["message"], "Bad.");
+        assert_eq!(v["errors"][1]["message"], "");
+        assert_eq!(v["errors"][3]["message"], 2);
+        assert_eq!(v["errors"][4]["message"], "plain");
+        assert!(strip(r#"{"errors":[{"message":"plain"}]}"#).is_none());
+        assert!(strip(r#"{"errors":"x"}"#).is_none());
+        assert!(strip(r#"{"data":"\"errors\""}"#).is_none());
+        assert!(strip(r#"{"errors""#).is_none());
+    }
+
+    #[test]
+    fn batches_need_a_json_array_body() {
+        let batched = |ct: Option<&str>, b: &str| {
+            batch_len(&req(Method::POST, "/graphql", ct), &bytes(b)).is_some()
+        };
+        assert!(batched(Some("application/json"), "[]"));
+        assert!(batched(Some("application/graphql+json"), "[]"));
+        assert!(!batched(Some("application/json"), "{}"));
+        assert!(!batched(Some("application/json"), "["));
+        assert!(!batched(Some("application/json"), ""));
+        assert!(!batched(Some("text/plain"), "[]"));
+    }
+
+    #[test]
+    fn depth_covers_every_operation_and_selection_kind() {
+        for op in ["", "query", "mutation", "subscription"] {
+            assert_eq!(depth(&format!("{op} {{ a {{ b }} c }}")), 2, "{op}");
+        }
+        assert_eq!(depth("{ ... on T { a } }"), 2);
+        assert_eq!(depth("{ ...Missing }"), 1);
+        assert_eq!(depth("{ ...F } fragment F on T { a { b } }"), 3);
+        // A cycle ends instead of recursing forever.
+        assert_eq!(
+            depth("{ ...A } fragment A on T { ...B } fragment B on T { ...A }"),
+            3
+        );
+    }
+
+    #[test]
+    fn counts_aliases_and_directives_everywhere() {
+        for op in ["", "query", "mutation", "subscription"] {
+            let doc = graphql_parser::parse_query::<String>(&format!(
+                "{op} {{ x: a @d ... on T @d {{ y: b }} ...F @d }} fragment F on T @d {{ z: c }}"
+            ))
+            .unwrap()
+            .into_static();
+            let stats = count_aliases_and_directives(&doc);
+            assert_eq!((stats.aliases, stats.directives), (3, 4), "{op}");
+        }
+    }
+
+    #[test]
+    fn cost_covers_every_operation_and_selection_kind() {
+        let cfg = cfg_base();
+        for op in ["", "query", "mutation", "subscription"] {
+            assert_eq!(cost(&format!("{op} {{ a {{ b }} c }}"), &cfg), 4.5, "{op}");
+        }
+        assert_eq!(cost("{ ... on T { a b } }", &cfg), 2.0);
+        assert_eq!(cost("{ ...Missing }", &cfg), 0.0);
+        assert_eq!(cost("{ ...F } fragment F on T { ...F }", &cfg), 1000.0);
+        let flat = GraphqlSecurityConfig {
+            cost_flatten_fragments: true,
+            ..cfg_base()
+        };
+        assert_eq!(cost("{ a { b } }", &flat), 3.0);
+    }
+
+    #[test]
+    fn page_size_multiplies_cost_once_and_never_lowers_it() {
+        let cfg = cfg_base();
+        assert_eq!(cost("{ a(x: 1, last: 5) }", &cfg), 5.0);
+        assert_eq!(cost("{ a(first: 5, last: 5) }", &cfg), 5.0);
+        assert_eq!(cost("{ a(first: 0) }", &cfg), 1.0);
+        assert_eq!(cost("{ a(first: -10) }", &cfg), 1.0);
+    }
+
+    #[test]
+    fn token_count_handles_every_lexical_form() {
+        assert_eq!(count_graphql_tokens("\u{feff}{a}"), 3);
+        assert_eq!(count_graphql_tokens(r#""""a \""" b""" x"#), 2);
+        assert_eq!(count_graphql_tokens(r#""""unterminated"#), 1);
+        assert_eq!(count_graphql_tokens(r#""a \" b" x"#), 2);
+        assert_eq!(count_graphql_tokens(r#""unterminated \"#), 1);
+        assert_eq!(count_graphql_tokens("1 -2 3.5e+10"), 3);
+        assert_eq!(count_graphql_tokens("- . ; é"), 0);
+        assert_eq!(count_graphql_tokens("!$&():=@[]{|}"), 13);
+        assert_eq!(count_graphql_tokens("# only a comment"), 0);
+    }
+
+    #[test]
+    fn limits_let_queries_at_the_limit_through() {
+        let cfg = GraphqlSecurityConfig {
+            max_query_bytes: Some(20),
+            max_tokens: Some(10),
+            max_depth: Some(2),
+            max_aliases: Some(1),
+            max_directives: Some(1),
+            max_cost: Some(4),
+            ..cfg_base()
+        };
+        assert_eq!(graphql_post(&cfg, "{x:a@d{b}}"), None);
+        assert_eq!(
+            graphql_post(&cfg, "{x:a y:b}"),
+            Some("graphql_aliases_exceeded")
+        );
+        assert_eq!(
+            graphql_post(&cfg, "{a @c @d}"),
+            Some("graphql_directives_exceeded")
+        );
+        assert_eq!(
+            graphql_post(&cfg, "{a{b{c}}}"),
+            Some("graphql_depth_exceeded")
+        );
+        assert_eq!(
+            graphql_post(&cfg, "{a b c d e}"),
+            Some("graphql_cost_exceeded")
+        );
+    }
+
+    #[test]
+    fn requests_without_a_query_pass() {
+        let cfg = GraphqlSecurityConfig {
+            block_introspection: true,
+            block_batch: true,
+            block_invalid_query: true,
+            allow_introspection_header: Some("not a header name".into()),
+            ..cfg_base()
+        };
+        let json = Some("application/json");
+        assert_eq!(
+            reason(&cfg, &req(Method::POST, "/graphql", json), "{}"),
+            None
+        );
+        assert_eq!(reason(&cfg, &req(Method::GET, "/health", None), ""), None);
+        // An unusable bypass header never switches the check off.
+        assert_eq!(
+            graphql_post(&cfg, "{__schema{types{name}}}"),
+            Some("graphql_introspection_blocked")
+        );
+    }
+
+    #[test]
+    fn blocks_percent_encoded_introspection_in_the_query_string() {
+        let cfg = GraphqlSecurityConfig {
+            block_introspection: true,
+            allow_get: true,
+            ..cfg_base()
+        };
+        let r = req(Method::GET, "/graphql?query=%7B%5F_schema%7Ba%7D%7D", None);
+        assert_eq!(reason(&cfg, &r, ""), Some("graphql_introspection_blocked"));
+        let raw = req(Method::GET, "/graphql?{__schema{a}}", None);
+        assert_eq!(
+            reason(&cfg, &raw, ""),
+            Some("graphql_introspection_blocked")
+        );
+        assert!(contains_introspection_bytes(b"__type"));
+    }
+
+    const PROBE: &str = "/graphql?query=%7B__typename%7D";
+
+    fn nested(levels: usize) -> String {
+        format!("{}a{}", "{a".repeat(levels), "}".repeat(levels))
+    }
+
+    #[test]
+    fn a_harmless_url_query_does_not_hide_the_body() {
+        let cfg = GraphqlSecurityConfig {
+            max_query_bytes: Some(2000),
+            max_tokens: Some(100),
+            max_depth: Some(5),
+            max_aliases: Some(2),
+            max_directives: Some(2),
+            max_cost: Some(50),
+            block_invalid_query: true,
+            ..cfg_base()
+        };
+        for (query, want) in [
+            ("{ok}".to_string(), None),
+            (nested(10), Some("graphql_depth_exceeded")),
+            ("{a:x b:x c:x}".into(), Some("graphql_aliases_exceeded")),
+            ("{a @x @x @x}".into(), Some("graphql_directives_exceeded")),
+            ("{a(first: 999)}".into(), Some("graphql_cost_exceeded")),
+            ("{a }".repeat(50), Some("graphql_max_tokens_exceeded")),
+            (" ".repeat(2001), Some("graphql_query_too_large")),
+            ("{".into(), Some("graphql_invalid_query")),
+        ] {
+            let json = serde_json::json!({ "query": query }).to_string();
+            for uri in ["/graphql", PROBE] {
+                let r = req(Method::POST, uri, Some("application/json"));
+                assert_eq!(reason(&cfg, &r, &json), want, "{uri} {query}");
+                let r = req(Method::POST, uri, Some("application/graphql"));
+                assert_eq!(reason(&cfg, &r, &query), want, "{uri} {query}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_does_not_hide_the_url_query() {
+        let cfg = GraphqlSecurityConfig {
+            max_depth: Some(5),
+            ..cfg_base()
+        };
+        let uri = format!(
+            "/graphql?query={}",
+            nested(10).replace('{', "%7B").replace('}', "%7D")
+        );
+        let r = req(Method::POST, &uri, Some("application/json"));
+        assert_eq!(
+            reason(&cfg, &r, r#"{"query":"{ok}"}"#),
+            Some("graphql_depth_exceeded")
+        );
+    }
+
+    #[test]
+    fn an_unparsable_url_query_does_not_hide_the_body() {
+        let cfg = GraphqlSecurityConfig {
+            max_depth: Some(5),
+            block_invalid_query: false,
+            ..cfg_base()
+        };
+        let json = serde_json::json!({ "query": nested(10) }).to_string();
+        let r = req(Method::POST, "/graphql?trace=1", Some("application/json"));
+        assert_eq!(reason(&cfg, &r, &json), Some("graphql_depth_exceeded"));
+    }
+
+    #[test]
+    fn every_repeated_url_parameter_is_checked() {
+        let cfg = GraphqlSecurityConfig {
+            allow_get: false,
+            block_introspection: true,
+            max_variables_keys: Some(1),
+            ..cfg_base()
+        };
+        let get = |extra: &str| {
+            let r = req(Method::GET, &format!("{PROBE}&{extra}"), None);
+            reason(&cfg, &r, "")
+        };
+        assert_eq!(get("query=%7B__typename%7D"), None);
+        assert_eq!(get("query=%7Busers%7D"), Some("graphql_get_disabled"));
+        assert_eq!(
+            get("query=%7B%5F%5Fschema%7Bx%7D%7D"),
+            Some("graphql_introspection_blocked")
+        );
+        let two = "%7B%22a%22%3A1%2C%22b%22%3A2%7D";
+        assert_eq!(
+            get(&format!("variables=%7B%7D&variables={two}")),
+            Some("graphql_variables_keys_exceeded")
+        );
+    }
+
+    #[test]
+    fn url_variables_do_not_hide_the_body_variables() {
+        let cfg = GraphqlSecurityConfig {
+            max_variables_keys: Some(1),
+            ..cfg_base()
+        };
+        let r = req(
+            Method::POST,
+            "/graphql?query=%7Ba%7D&variables=%7B%7D",
+            Some("application/json"),
+        );
+        assert_eq!(
+            reason(&cfg, &r, r#"{"query":"{a}","variables":{"a":1,"b":2}}"#),
+            Some("graphql_variables_keys_exceeded")
+        );
+    }
+
+    /// `n` fragments that each spread the next one `width` times.
+    #[test]
+    fn every_operation_in_a_batch_is_checked() {
+        let cfg = GraphqlSecurityConfig {
+            max_query_bytes: Some(2000),
+            max_tokens: Some(100),
+            max_depth: Some(5),
+            max_aliases: Some(2),
+            max_directives: Some(2),
+            max_cost: Some(50),
+            block_invalid_query: true,
+            ..cfg_base()
+        };
+        for (query, want) in [
+            ("{ok}".to_string(), None),
+            (nested(10), Some("graphql_depth_exceeded")),
+            ("{a:x b:x c:x}".into(), Some("graphql_aliases_exceeded")),
+            ("{a @x @x @x}".into(), Some("graphql_directives_exceeded")),
+            ("{a(first: 999)}".into(), Some("graphql_cost_exceeded")),
+            ("{a }".repeat(50), Some("graphql_max_tokens_exceeded")),
+            (" ".repeat(2001), Some("graphql_query_too_large")),
+            ("{".into(), Some("graphql_invalid_query")),
+        ] {
+            let op = serde_json::json!({ "query": query });
+            let ok = serde_json::json!({ "query": "{ok}" });
+            let not_an_operation = serde_json::json!(1);
+            for batch in [
+                serde_json::json!([op]),
+                serde_json::json!([op, ok]),
+                serde_json::json!([not_an_operation, ok, op]),
+            ] {
+                for ct in ["application/json", "application/graphql+json"] {
+                    let r = req(Method::POST, "/graphql", Some(ct));
+                    assert_eq!(reason(&cfg, &r, &batch.to_string()), want, "{ct} {batch}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enforces_max_batch_operations() {
+        let cfg = GraphqlSecurityConfig {
+            max_batch_operations: Some(2),
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/json"));
+        let batch = |n: usize| format!("[{}]", vec![r#"{"query":"{a}"}"#; n].join(","));
+        let too_large = Some("graphql_batch_too_large");
+        assert_eq!(reason(&cfg, &r, r#"{"query":"{a}"}"#), None);
+        assert_eq!(reason(&cfg, &r, &batch(2)), None);
+        assert_eq!(reason(&cfg, &r, &batch(3)), too_large);
+        // Elements without a query (e.g. persisted queries) count as well.
+        assert_eq!(reason(&cfg, &r, "[{},{},{}]"), too_large);
+        assert_eq!(reason(&cfg_base(), &r, &batch(500)), None);
+
+        let blocked = GraphqlSecurityConfig {
+            block_batch: true,
+            ..cfg
+        };
+        assert_eq!(
+            reason(&blocked, &r, &batch(1)),
+            Some("graphql_batch_blocked")
+        );
+    }
+
+    #[test]
+    fn variables_of_every_batched_operation_are_checked() {
+        let cfg = GraphqlSecurityConfig {
+            max_variables_keys: Some(1),
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/json"));
+        let batch = |second: &str| {
+            format!(
+                r#"[{{"query":"{{a}}","variables":{{"a":1}}}},{{"query":"{{a}}","variables":{second}}}]"#
+            )
+        };
+        assert_eq!(reason(&cfg, &r, &batch(r#"{"a":1}"#)), None);
+        assert_eq!(
+            reason(&cfg, &r, &batch(r#"{"a":1,"b":2}"#)),
+            Some("graphql_variables_keys_exceeded")
+        );
+    }
+
+    #[test]
+    fn json_escapes_do_not_hide_introspection() {
+        let cfg = GraphqlSecurityConfig {
+            block_introspection: true,
+            ..cfg_base()
+        };
+        let r = req(Method::POST, "/graphql", Some("application/json"));
+        let op = r#"{"query":"{\u005f_schema{a}}"}"#;
+        for body in [op.to_string(), format!("[{op}]")] {
+            assert_eq!(
+                reason(&cfg, &r, &body),
+                Some("graphql_introspection_blocked"),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_suggestions_from_every_batched_response() {
+        let body = br#"[{"data":1},{"errors":[{"message":"No x. Did you mean y?"}]},2]"#;
+        let out = strip_graphql_field_suggestions(body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!([{"data":1},{"errors":[{"message":"No x."}]},2])
+        );
+        assert!(strip_graphql_field_suggestions(br#"[{"errors":[]}]"#).is_none());
+    }
+
+    fn fragment_chain(n: usize, width: usize) -> String {
+        let mut q = String::from("{ ...F0 }");
+        for i in 0..n {
+            let spread = format!(" ...F{}", i + 1).repeat(width);
+            q.push_str(&format!(" fragment F{i} on T {{{spread} }}"));
+        }
+        q.push_str(&format!(" fragment F{n} on T {{ a }}"));
+        q
+    }
+
+    #[test]
+    fn nested_fragments_are_measured_in_linear_time() {
+        // Written out, this is 2^60 fields: it would never finish if spreads were expanded.
+        let q = fragment_chain(60, 2);
+        assert_eq!(depth(&q), 62);
+        assert_eq!(cost(&q, &cfg_base()), 2f64.powi(60));
+
+        // The same with a cycle at the end, which must not bring the expansion back.
+        let q = q.replace("F60 on T { a }", "F60 on T { ...F0 ...F0 }");
+        assert!(depth(&q) >= 61);
+        assert!(cost(&q, &cfg_base()) >= 2f64.powi(60));
+    }
+
+    #[test]
+    fn a_long_fragment_chain_does_not_overflow_the_stack() {
+        let q = fragment_chain(20_000, 1);
+        assert_eq!(depth(&q), 20_002);
+        assert_eq!(cost(&q, &cfg_base()), 1.0);
     }
 }

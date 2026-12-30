@@ -29,7 +29,7 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); p=next(p for p in m["packages"] if p["name"]=="graphql-waf"); print(p["version"])')"
+          version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); p=next(p for p in m["packages"] if p["name"]=="tollgate"); print(p["version"])')"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
@@ -83,9 +83,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/graphql-waf "dist/graphql-waf-linux-amd64"
+          cp target/release/tollgate "dist/tollgate-linux-amd64"
           cp dvga-like-server/target/release/dvga-like-server "dist/dvga-like-server-linux-amd64"
-          cp target-arm64/release/graphql-waf "dist/graphql-waf-linux-arm64"
+          cp target-arm64/release/tollgate "dist/tollgate-linux-arm64"
           cp target-arm64/release/dvga-like-server "dist/dvga-like-server-linux-arm64"
 
       - uses: actions/upload-artifact@v4
@@ -122,9 +122,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/aarch64-apple-darwin/release/graphql-waf "dist/graphql-waf-macos-arm64"
+          cp target/aarch64-apple-darwin/release/tollgate "dist/tollgate-macos-arm64"
           cp dvga-like-server/target/aarch64-apple-darwin/release/dvga-like-server "dist/dvga-like-server-macos-arm64"
-          cp target/x86_64-apple-darwin/release/graphql-waf "dist/graphql-waf-macos-amd64"
+          cp target/x86_64-apple-darwin/release/tollgate "dist/tollgate-macos-amd64"
           cp dvga-like-server/target/x86_64-apple-darwin/release/dvga-like-server "dist/dvga-like-server-macos-amd64"
 
       - uses: actions/upload-artifact@v4
@@ -155,7 +155,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/graphql-waf.exe "dist/graphql-waf-windows-amd64.exe"
+          cp target/release/tollgate.exe "dist/tollgate-windows-amd64.exe"
           cp dvga-like-server/target/release/dvga-like-server.exe "dist/dvga-like-server-windows-amd64.exe"
 
       - uses: actions/upload-artifact@v4
@@ -195,7 +195,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/graphql-waf "dist/graphql-waf-freebsd-amd64"
+          cp target/release/tollgate "dist/tollgate-freebsd-amd64"
           cp dvga-like-server/target/release/dvga-like-server "dist/dvga-like-server-freebsd-amd64"
 
       - uses: actions/upload-artifact@v4
@@ -228,7 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/graphql-waf "dist/graphql-waf-openbsd-amd64"
+          cp target/release/tollgate "dist/tollgate-openbsd-amd64"
           cp dvga-like-server/target/release/dvga-like-server "dist/dvga-like-server-openbsd-amd64"
 
       - uses: actions/upload-artifact@v4
@@ -261,7 +261,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/graphql-waf "dist/graphql-waf-netbsd-amd64"
+          cp target/release/tollgate "dist/tollgate-netbsd-amd64"
           cp dvga-like-server/target/release/dvga-like-server "dist/dvga-like-server-netbsd-amd64"
 
       - uses: actions/upload-artifact@v4

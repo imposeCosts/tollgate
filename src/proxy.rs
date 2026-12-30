@@ -33,7 +33,7 @@ pub enum WafMode {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "graphql-waf",
+    name = "tollgate",
     about = "REST reverse-proxy WAF using zentinel-modsec + wirefilter"
 )]
 pub struct Cli {
@@ -135,6 +135,10 @@ pub struct Cli {
     )]
     pub block_graphql_batch: Option<bool>,
 
+    /// GraphQL protection: max number of operations in a batched JSON request.
+    #[arg(long, env = "WAF_GRAPHQL_MAX_BATCH_OPERATIONS")]
+    pub graphql_max_batch_operations: Option<usize>,
+
     /// GraphQL protection: block invalid GraphQL queries (parse failures) when a query is present.
     #[arg(
         long,
@@ -155,9 +159,23 @@ pub struct Cli {
     )]
     pub graphql_allow_get: Option<bool>,
 
+    /// GraphQL protection: block requests targeting the `/graphiql` path.
+    #[arg(
+        long,
+        env = "WAF_GRAPHQL_BLOCK_GRAPHIQL",
+        default_missing_value = "true",
+        num_args = 0..=1
+    )]
+    pub graphql_block_graphiql: Option<bool>,
+
     /// GraphQL protection: maximum query document bytes (after decoding/parsing).
     #[arg(long, env = "WAF_GRAPHQL_MAX_QUERY_BYTES")]
     pub graphql_max_query_bytes: Option<usize>,
+
+    /// GraphQL protection: maximum number of GraphQL lexer tokens in the query document.
+    /// Distinct from `max_query_bytes` -- bounds parser work independent of raw byte size.
+    #[arg(long, env = "WAF_GRAPHQL_MAX_TOKENS")]
+    pub graphql_max_tokens: Option<usize>,
 
     /// GraphQL protection: maximum selection depth.
     #[arg(long, env = "WAF_GRAPHQL_MAX_DEPTH")]
@@ -809,6 +827,14 @@ pub async fn run(cli: Cli) -> Result<()> {
                 .and_then(|c| c.graphql.as_ref()?.allow_get)
         })
         .unwrap_or(false);
+    let gql_block_graphiql = cli
+        .graphql_block_graphiql
+        .or_else(|| {
+            file_cfg
+                .as_ref()
+                .and_then(|c| c.graphql.as_ref()?.block_graphiql)
+        })
+        .unwrap_or(false);
     let gql_allow_introspection_header =
         cli.graphql_allow_introspection_header.clone().or_else(|| {
             file_cfg
@@ -819,6 +845,11 @@ pub async fn run(cli: Cli) -> Result<()> {
         file_cfg
             .as_ref()
             .and_then(|c| c.graphql.as_ref()?.max_query_bytes)
+    });
+    let gql_max_tokens = cli.graphql_max_tokens.or_else(|| {
+        file_cfg
+            .as_ref()
+            .and_then(|c| c.graphql.as_ref()?.max_tokens)
     });
     let gql_max_depth = cli.graphql_max_depth.or_else(|| {
         file_cfg
@@ -888,6 +919,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             .as_ref()
             .and_then(|c| c.graphql.as_ref()?.max_variables_array_len)
     });
+    let gql_max_batch_operations = cli.graphql_max_batch_operations.or_else(|| {
+        file_cfg
+            .as_ref()
+            .and_then(|c| c.graphql.as_ref()?.max_batch_operations)
+    });
     let gql_block_field_suggestions = cli.graphql_block_field_suggestions.or_else(|| {
         file_cfg
             .as_ref()
@@ -913,7 +949,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             block_introspection: gql_block_introspection,
             allow_introspection_header: gql_allow_introspection_header,
             allow_get: gql_allow_get,
+            block_graphiql: gql_block_graphiql,
             max_query_bytes: gql_max_query_bytes,
+            max_tokens: gql_max_tokens,
             max_depth: gql_max_depth,
             max_aliases: gql_max_aliases,
             max_directives: gql_max_directives,
@@ -929,6 +967,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             max_variables_keys: gql_max_variables_keys,
             max_variables_array_len: gql_max_variables_array_len,
             block_batch: gql_block_batch,
+            max_batch_operations: gql_max_batch_operations,
             block_invalid_query: gql_block_invalid,
             block_field_suggestions: gql_block_field_suggestions.unwrap_or(true),
             max_response_bytes: gql_max_response_bytes.unwrap_or(256 * 1024),
@@ -1186,5 +1225,133 @@ mod tests {
             .unwrap();
         let err = evaluate_wirefilter("not a valid expression (((", &req).unwrap_err();
         assert!(err.to_string().contains("wirefilter"));
+    }
+
+    #[test]
+    fn settings_fall_back_to_the_config_file() {
+        let file_cfg = cfg_with_waf(WafSection {
+            listen_host: Some("0.0.0.0".to_string()),
+            listen_port: Some(9000),
+            max_body_bytes: Some(2048),
+            reject_oversized_body: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(resolve_listen_host(None, Some(&file_cfg)), "0.0.0.0");
+        assert_eq!(resolve_listen_host(Some("::1"), Some(&file_cfg)), "::1");
+        assert_eq!(resolve_listen_port(None, Some(&file_cfg)), 9000);
+        assert_eq!(resolve_listen_port(Some(1), Some(&file_cfg)), 1);
+        assert_eq!(resolve_max_body_bytes(None, Some(&file_cfg)), 2048);
+        assert!(!resolve_reject_oversized_body(None, Some(&file_cfg)));
+    }
+
+    #[test]
+    fn resolve_mode_reads_every_file_value_in_any_case() {
+        for (text, mode) in [
+            ("OFF", WafMode::Off),
+            ("Audit", WafMode::Audit),
+            ("block", WafMode::Block),
+        ] {
+            let file_cfg = cfg_with_waf(WafSection {
+                mode: Some(text.to_string()),
+                ..Default::default()
+            });
+            assert_eq!(resolve_mode(None, Some(&file_cfg)), mode);
+        }
+    }
+
+    #[test]
+    fn wirefilter_sees_every_request_field() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/graphql?a=1")
+            .header(header::HOST, "example.com")
+            .header(header::USER_AGENT, "sqlmap")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .header(header::AUTHORIZATION, "Bearer x")
+            .header("x-forwarded-for", "1.1.1.1")
+            .header("x-real-ip", "2.2.2.2")
+            .body(Body::empty())
+            .unwrap();
+        for expr in [
+            r#"http.host == "example.com""#,
+            r#"http.user_agent contains "sqlmap""#,
+            r#"http.content_type == "text/plain""#,
+            r#"http.request.uri.path == "/graphql""#,
+            r#"http.request.uri.query == "a=1""#,
+            r#"http.request.headers.authorization == "Bearer x""#,
+            r#"http.request.headers.x_forwarded_for == "1.1.1.1""#,
+            r#"http.request.headers.x_real_ip == "2.2.2.2""#,
+        ] {
+            assert!(evaluate_wirefilter(expr, &req).unwrap(), "{expr}");
+        }
+    }
+
+    const BLOCK_HEADER: &str =
+        "SecRuleEngine On\nSecRule REQUEST_HEADERS:x-bad \"@streq yes\" \"id:1,phase:1,deny,status:403\"\n";
+    const BLOCK_BODY: &str =
+        "SecRequestBodyAccess On\nSecRule REQUEST_BODY \"@contains evil\" \"id:2,phase:2,deny,status:403\"\n";
+
+    #[test]
+    fn modsec_rules_load_from_globs_and_literal_paths() {
+        let dir = std::env::temp_dir().join(format!("tollgate-modsec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.conf"), BLOCK_HEADER).unwrap();
+        std::fs::write(dir.join("b.conf"), BLOCK_BODY).unwrap();
+        let at = |name: &str| vec![dir.join(name).display().to_string()];
+
+        assert!(load_modsec(&[]).unwrap().is_none());
+        let modsec = load_modsec(&at("*.conf")).unwrap().unwrap();
+        let inspect = |header: &str, body: &'static str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/graphql")
+                .header("x-bad", header)
+                .body(Body::empty())
+                .unwrap();
+            modsec_inspect(&modsec, &req, &HttpBodyBytes::from_static(body.as_bytes()))
+                .unwrap()
+                .map(|i| i.status)
+        };
+        assert_eq!(inspect("no", ""), None);
+        assert_eq!(inspect("no", "fine"), None);
+        assert_eq!(inspect("yes", ""), Some(403));
+        assert_eq!(inspect("no", "evil"), Some(403));
+
+        // A name that is not a match for itself as a glob is read as a plain path.
+        std::fs::write(dir.join("c[1].conf"), BLOCK_BODY).unwrap();
+        assert!(load_modsec(&at("c[1].conf")).unwrap().is_some());
+
+        let missing = load_modsec(&at("missing.conf")).err().unwrap();
+        assert!(missing.to_string().starts_with("read modsec rules file"));
+        let pattern = load_modsec(&["***".to_string()]).err().unwrap();
+        assert!(pattern.to_string().starts_with("invalid glob pattern"));
+        std::fs::write(dir.join("bad.rules"), "SecRule\n").unwrap();
+        let bad = load_modsec(&at("bad.rules")).err().unwrap();
+        assert_eq!(bad.to_string(), "compile modsec rules");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn cli(args: &[&str]) -> Cli {
+        Cli::parse_from(["tollgate", "--disable-logging"].iter().chain(args))
+    }
+
+    #[tokio::test]
+    async fn run_refuses_bad_settings_before_listening() {
+        for (args, want) in [
+            (vec![], "missing upstream"),
+            (vec!["--upstream", "nope"], "parse upstream URL"),
+            (
+                vec!["--upstream", "ftp://x"],
+                "upstream must be http:// or https://",
+            ),
+            (
+                vec!["--upstream", "http://x", "--listen-host", "not an ip"],
+                "parse listen address",
+            ),
+            (vec!["--config", "/no/such/file.toml"], "read config file"),
+        ] {
+            let err = run(cli(&args)).await.unwrap_err();
+            assert!(err.to_string().contains(want), "{args:?}: {err}");
+        }
     }
 }

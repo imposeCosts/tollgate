@@ -12,7 +12,7 @@ make clippy          # cargo clippy -- -D warnings (root crate)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `fmt`, `clippy`, `test`, and `build` for **both** the root
-`graphql-waf` crate and `dvga-like-server/` — make sure both pass locally before opening a PR.
+`tollgate` crate and `dvga-like-server/` — make sure both pass locally before opening a PR.
 
 A `rust-toolchain.toml` pins the exact Rust version used in CI; `rustup` will pick it up
 automatically.
@@ -66,6 +66,9 @@ targets against a running WAF instance — see the Makefile for the full list of
 
 - Keep PRs focused; a bug fix doesn't need unrelated cleanup bundled in.
 - Add or update tests for any behavior change (see `src/graphql_security.rs` and `src/proxy.rs`
-  for the existing unit-test style, and `tests/proxy_integration.rs` for integration-test style).
+  for the existing unit-test style, `tests/proxy_integration.rs` for integration-test style, and
+  `tests/cli.rs` for tests that run the built binary with flags and config files).
 - If a change affects a documented config field, update the "Configuration reference" table in
   `README.md` and `waf.example.toml` together so they don't drift.
+- A new `GraphqlSecurityConfig` field must also be added to `fuzz/fuzz_targets/graphql_security.rs`:
+  the fuzz crate is built separately, so `cargo test` does not notice when it stops compiling.

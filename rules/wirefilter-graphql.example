@@ -1,4 +1,4 @@
-# GraphQL-focused wirefilter expressions for graphql-waf
+# GraphQL-focused wirefilter expressions for tollgate
 # -------------------------------------------------------
 # The proxy loads a single `--wirefilter`/`waf.wirefilter` expression, so treat this file as a
 # menu: copy ONE expression (no `#` lines) into your config, or combine multiple conditions with

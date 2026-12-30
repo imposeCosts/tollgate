@@ -1,7 +1,7 @@
 #![no_main]
 
 use bytes::Bytes;
-use graphql_waf::graphql_security::{
+use tollgate::graphql_security::{
     evaluate_graphql_security, strip_graphql_field_suggestions, GraphqlSecurityConfig,
 };
 use http::Request;
@@ -15,7 +15,9 @@ fn cfg() -> GraphqlSecurityConfig {
         block_introspection: true,
         allow_introspection_header: None,
         allow_get: false,
+        block_graphiql: true,
         max_query_bytes: Some(8192),
+        max_tokens: Some(1000),
         max_depth: Some(20),
         max_aliases: Some(50),
         max_directives: Some(50),
@@ -31,6 +33,7 @@ fn cfg() -> GraphqlSecurityConfig {
         max_variables_keys: Some(100),
         max_variables_array_len: Some(1000),
         block_batch: true,
+        max_batch_operations: Some(10),
         block_invalid_query: true,
         block_field_suggestions: true,
         max_response_bytes: 256 * 1024,

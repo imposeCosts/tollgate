@@ -22,6 +22,8 @@ enabled = true
 block_introspection = true
 # allow_introspection_header = "X-GoTestWAF-Test"
 block_batch = false
+# Disable the interactive GraphiQL explorer in production (OWASP GraphQL Cheat Sheet).
+# block_graphiql = true
 
 # Abuse limits: these are unenforced (unlimited) unless set. The values below are a reasonable
 # starting point for a typical CRUD-style API (also used by `make run-dev`/`make waf-run`) --
@@ -34,12 +36,21 @@ block_batch = false
 # max_aliases / max_directives: aliasing and directive-repetition are common batching/DoS
 #   vectors (requesting the same expensive field hundreds of times via aliases); only raise
 #   these if your clients have a legitimate need for many aliases in one query.
+# max_tokens: bounds GraphQL lexer token count, independent of max_query_bytes -- a compact
+#   document can still contain a pathological number of tokens (e.g. hundreds of short
+#   aliases), which is what drives parser CPU/heap usage rather than raw byte size.
 # max_cost: schema-agnostic approximation combining object/scalar counts and depth -- tune
 #   cost_scalar_cost/cost_object_cost/cost_depth_cost_factor below if this schema's fields are
-#   unusually expensive (e.g. fields backed by external calls) rather than uniform reads.
+#   unusually expensive (e.g. fields backed by external calls) rather than uniform reads. A
+#   literal `first`/`last` argument multiplies a field's cost (e.g. `items(first: 1000)`), so
+#   large page sizes can't be used to bypass this limit.
+# max_batch_operations: the limits here apply to each operation of a batch separately, so this
+#   bounds the total work of one request. No effect when block_batch = true.
 max_query_bytes = 8192
+max_tokens = 1000
 max_depth = 20
 max_aliases = 50
 max_directives = 50
 max_cost = 200
+max_batch_operations = 10
 

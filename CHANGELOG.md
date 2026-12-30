@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Added
+- `max_batch_operations` (`--graphql-max-batch-operations`): caps the number of operations in a
+  batched JSON request. Unset (unlimited) by default.
+- Tests that run the built binary (`tests/cli.rs`), and more unit and integration tests for the
+  proxy, the configuration and `dvga-like-server`.
+
+### Changed
+- A request whose URL holds a valid query but whose body is not GraphQL is now blocked when
+  `block_invalid_query` is on (the default), because the body is no longer ignored.
+
+### Fixed
+- The `graphql_security` fuzz target was missing two settings and did not compile.
+
+### Security
+- GraphQL limits are now applied to the query document and variables in the URL **and** in the
+  body, and to every repeated `query` / `variables` parameter. Previously only the first one found
+  was checked, so `POST /graphql?query={__typename}` let any body through.
+- Depth and cost of nested fragments are computed in linear time. Previously a request of under
+  1 KB could hold a CPU for many seconds, and a long chain of fragments could overflow the stack.
+- Query and variables limits, and field-suggestion stripping, now apply to every operation of a
+  batched JSON request. Previously batches skipped them unless `block_batch` was set. Limits are
+  per operation; set `max_batch_operations` to cap their number.
+- `application/graphql+json` bodies are read as JSON, and introspection written with JSON escapes
+  (`\u005f_schema`) is detected.
+
 ## [0.1.1] - 2026-07-29
 
 ### Added

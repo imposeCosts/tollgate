@@ -1,4 +1,4 @@
-# Example wirefilter expressions for graphql-waf
+# Example wirefilter expressions for tollgate
 # -----------------------------------------------
 # The proxy does not load this file automatically. Copy one expression (no # lines)
 # into --wirefilter on the CLI or into [waf] wirefilter in your TOML config.

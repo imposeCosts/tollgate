@@ -22,7 +22,7 @@ will be released and the reporter credited (unless anonymity is requested).
 ## Scope Notes
 
 - `dvga-like-server/` and the files under `rules/`, `gotestwaf-testcases/`, and `k6/` are
-  intentionally vulnerable/permissive test fixtures used to exercise `graphql-waf` itself — do
+  intentionally vulnerable/permissive test fixtures used to exercise `tollgate` itself — do
   not report issues found only in that harness as vulnerabilities in the WAF.
 - `rules/modsec-gotestwaf-100.conf` and similar files under `rules/` are explicitly tuned to
   score well against the GoTestWAF benchmark and are documented as **not** production defaults;
